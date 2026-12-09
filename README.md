@@ -155,8 +155,12 @@ test certificate — the scripts create one on first run.
 
 ## Author
 
-**Magpie0817** — driver, tool, and everything in `src/`, `tool/xtest.c`, `inf/`
-and `scripts/`.
+**Magpie0817** — project author and copyright holder. Driver, tool, and
+everything in `src/`, `tool/xtest.c`, `inf/` and `scripts/`.
+
+Developed in collaboration with **DeepSeek 4.1 Flash 1017** — the exploit flows
+(A5/A6/A7), the transfer-level tracing instrumentation and most of the
+documentation were worked out and written together.
 
 ## Acknowledgements
 
