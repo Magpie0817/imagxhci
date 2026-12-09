@@ -32,16 +32,28 @@ actually been run on hardware, not what is theoretically possible.
 | **A9 / A9X** | iPhone 6s / 6s Plus / SE (1st), iPad Pro 9.7 | checkm8 | ⏳ not yet supported |
 | **A10 / A10X** | iPhone 7 / 7 Plus, iPad Pro 10.5 / 12.9 (2nd) | checkm8 | ⏳ not yet supported |
 | **A11** | iPhone 8 / 8 Plus / X | checkm8 | ⏳ not yet supported |
-| **A12 / A13** | iPhone XS / XR, iPhone 11 series | usbliter8 | ❌ **not supported** — see note |
+| **A12 / A13** | iPhone XS / XR, iPhone 11 series | usbliter8 | ❌ **not supported** — outside checkm8; see note |
 
-### Why A12 / A13 are out of scope
+### About A12 / A13
 
-checkm8 does not cover these SoCs. The only public path is **usbliter8**, and it
-depends on delivering a transfer that ends **inside** a USB packet — a "half
-packet". An xHCI host controller cannot produce that: it always frames data into
-full `wMaxPacketSize` packets plus a single terminating short packet, and that
-boundary is not software-controllable. No amount of driver-side trickery changes
-it, so A12/A13 cannot be reached from a normal xHCI host.
+checkm8 does not cover these SoCs. The public path is **usbliter8**
+(Paradigm Shift, 2026), which targets a hardware defect in the **Synopsys DWC2**
+USB controller used by the A12/A13 SecureROM:
+
+- the controller caches at most 3 consecutive setup packets;
+- on the 4th it "resets" by subtracting 24 bytes from the DMA address;
+- but each received packet only advances that address by its actual length.
+
+Sending a sustained sequence of very short data packets therefore walks the DMA
+pointer **backwards** by 12 bytes per cycle, producing a buffer underflow. On
+A12 that underflow lands next to the USB task stack; on A13 the chain has to
+bypass pointer authentication first.
+
+**This is not a host-side impossibility.** A control transfer with a 4-byte data
+stage is a plain short packet, and this driver can issue those. The blocker is
+scope: usbliter8 is a separate exploit per bootrom version, it needs its own
+reverse engineering of offsets and gadgets, and the A13 variant needs a PAC
+bypass. It is not implemented here and is not on the near-term roadmap.
 
 ### Notes on the A5 / A7 gap
 
@@ -171,6 +183,6 @@ Windows 上直接驱动 xHCI 控制器的内核驱动，用于 checkm8 类攻击
 | A6 / A6X（iPhone 5 / 5c / iPad 4） | ✅ 已支持：iPhone5,4 实测 PWND |
 | A7（iPhone 5s / iPad Air / iPad mini 2） | 🚧 开发中：全流程可跑，未 PWND |
 | A8 ~ A11 | ⏳ 尚未支持 |
-| A12 / A13 | ❌ 不被支持：usbliter8 需要发出「半个包」，xHCI 主机做不到（控制器永远按 wMaxPacketSize 整包发送，只用一个短包收尾，边界不由软件控制） |
+| A12 / A13 | ❌ 不在计划内：checkm8 不覆盖这两代；usbliter8 是另一条完全独立的利用链（DWC2 控制器的 DMA 指针倒退），需要按 bootrom 版本单独逆向，A13 还要过 PAC。技术上 xHCI 能发出它需要的短包，是工程量问题，不是做不到 |
 
 ⚠️ 绑定后该控制器上的所有 USB 设备会失效，只在你能够重启的机器上使用。
