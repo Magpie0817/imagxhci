@@ -17,10 +17,46 @@ tooling, implemented from scratch against the xHCI spec.
 
 ---
 
-## Status
+## Chip support plan
 
-| SoC | Devices | State |
-|---|---|---|
+Everything from **A4 through A11** is in scope. Status below reflects what has
+actually been run on hardware, not what is theoretically possible.
+
+| SoC | Devices | Exploit | Status |
+|---|---|---|---|
+| **A4** | iPhone 4, iPod touch 4 | limera1n | ✅ **works** — pwned DFU + ramdisk boot confirmed (driven through `irecovery`, not this driver) |
+| **A5 / A5X** | iPhone 4S, iPad 2, iPad 3, iPod touch 5 | checkm8 | 🚧 **in progress** — the overflow write lands and the device survives, but no `PWND` yet |
+| **A6 / A6X** | iPhone 5 / 5c, iPad 4 | checkm8 | ✅ **works** — `PWND:[checkm8]` confirmed on iPhone5,4 |
+| **A7** | iPhone 5s, iPad Air, iPad mini 2 | checkm8 | 🚧 **in progress** — full flow runs (heap grooming, overwrite, payload all accepted); not yet pwned on Windows |
+| **A8 / A8X** | iPhone 6 / 6 Plus, iPad mini 4, iPad Air 2, iPod touch 6 | checkm8 | ⏳ not yet supported |
+| **A9 / A9X** | iPhone 6s / 6s Plus / SE (1st), iPad Pro 9.7 | checkm8 | ⏳ not yet supported |
+| **A10 / A10X** | iPhone 7 / 7 Plus, iPad Pro 10.5 / 12.9 (2nd) | checkm8 | ⏳ not yet supported |
+| **A11** | iPhone 8 / 8 Plus / X | checkm8 | ⏳ not yet supported |
+| **A12 / A13** | iPhone XS / XR, iPhone 11 series | usbliter8 | ❌ **not supported** — see note |
+
+### Why A12 / A13 are out of scope
+
+checkm8 does not cover these SoCs. The only public path is **usbliter8**, and it
+depends on delivering a transfer that ends **inside** a USB packet — a "half
+packet". An xHCI host controller cannot produce that: it always frames data into
+full `wMaxPacketSize` packets plus a single terminating short packet, and that
+boundary is not software-controllable. No amount of driver-side trickery changes
+it, so A12/A13 cannot be reached from a normal xHCI host.
+
+### Notes on the A5 / A7 gap
+
+After `SET_FEATURE(ENDPOINT_HALT)` on `EP0-IN`, macOS automatically clears the
+pipe stall (its USB stack issues the equivalent of a `ClearPipeStall` on the
+default pipe). Neither libusb nor this driver does, and this bootrom refuses a
+manual `CLEAR_FEATURE` — only a port reset recovers the endpoint, and a port
+reset also discards the UAF state the exploit depends on.
+
+That, plus the difference between libusb's transfer *cancel* and our
+`Stop Endpoint` at the transfer level, is where the remaining A5/A7 work sits.
+A macOS capture of a working run is the most direct way to close it; tooling for
+that lives in `docs/` of the main project.
+
+---|---|---|
 | **A6 / A6X** | iPhone 5 / 5c, iPad 4 | ✅ **works** — `PWND:[checkm8]` confirmed on iPhone5,4 |
 | **A7** | iPhone 5s, iPad Air, iPad mini 2 | ⚠️ full flow runs (7936-entry heap grooming, overwrite, payload all accepted), **not yet pwned** on Windows |
 | **A5** | iPhone 4S, iPad 2, iPad 3 | ⚠️ partial — the overflow write lands, no PWND yet |
@@ -126,7 +162,15 @@ Windows 上直接驱动 xHCI 控制器的内核驱动，用于 checkm8 类攻击
 之所以需要它：libusb 发不出「数据比 `wLength` 长」的控制传输，也不能精确地
 「传一半就掐断」——而这两个正是 checkm8 在 A5/A6/A7 上的关键动作。
 
-现状：**A6/A6X 已打通**（iPhone5,4 实测拿到 `PWND:[checkm8]`）；
-A7 全流程可跑但尚未 pwn；A5 部分打通。
+**芯片计划（A4~A11 全部在计划内）**
+
+| 芯片 | 状态 |
+|---|---|
+| A4（iPhone 4 / iPod touch 4） | ✅ 已支持（limera1n，走 irecovery 通道） |
+| A5 / A5X（iPhone 4S / iPad 2 / iPad 3） | 🚧 开发中：溢出写入已落地，未 PWND |
+| A6 / A6X（iPhone 5 / 5c / iPad 4） | ✅ 已支持：iPhone5,4 实测 PWND |
+| A7（iPhone 5s / iPad Air / iPad mini 2） | 🚧 开发中：全流程可跑，未 PWND |
+| A8 ~ A11 | ⏳ 尚未支持 |
+| A12 / A13 | ❌ 不被支持：usbliter8 需要发出「半个包」，xHCI 主机做不到（控制器永远按 wMaxPacketSize 整包发送，只用一个短包收尾，边界不由软件控制） |
 
 ⚠️ 绑定后该控制器上的所有 USB 设备会失效，只在你能够重启的机器上使用。
