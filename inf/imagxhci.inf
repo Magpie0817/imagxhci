@@ -1,0 +1,81 @@
+[Version]
+Signature="$Windows NT$"
+Class=USB
+ClassGuid={36FC9E60-C465-11CF-8056-444553540000}
+Provider=%MFG%
+CatalogFile=imagxhci.cat
+DriverVer=12/06/2026,1.0.0.75
+
+[Manufacturer]
+%MFG%=DeviceList,NTamd64
+
+[DeviceList.NTamd64]
+; generic class-code fallback
+%DEV%=Install, PCI\CC_0C0330
+
+; Intel PCH xHCI (prefix match, any SUBSYS/REV)
+%DEV%=Install, PCI\VEN_8086&DEV_A0ED
+%DEV%=Install, PCI\VEN_8086&DEV_7E7D
+%DEV%=Install, PCI\VEN_8086&DEV_7EC0
+%DEV%=Install, PCI\VEN_8086&DEV_7AE0
+%DEV%=Install, PCI\VEN_8086&DEV_51ED
+%DEV%=Install, PCI\VEN_8086&DEV_43ED
+%DEV%=Install, PCI\VEN_8086&DEV_A12F
+%DEV%=Install, PCI\VEN_8086&DEV_A1AF
+%DEV%=Install, PCI\VEN_8086&DEV_9DED
+%DEV%=Install, PCI\VEN_8086&DEV_A2AF
+%DEV%=Install, PCI\VEN_8086&DEV_A36D
+%DEV%=Install, PCI\VEN_8086&DEV_15B5
+%DEV%=Install, PCI\VEN_8086&DEV_15C1
+%DEV%=Install, PCI\VEN_8086&DEV_15D4
+%DEV%=Install, PCI\VEN_8086&DEV_22B5
+%DEV%=Install, PCI\VEN_8086&DEV_31A0
+%DEV%=Install, PCI\VEN_8086&DEV_4BED
+
+; AMD
+%DEV%=Install, PCI\VEN_1022&DEV_149C
+%DEV%=Install, PCI\VEN_1022&DEV_43D5
+%DEV%=Install, PCI\VEN_1022&DEV_15E0
+%DEV%=Install, PCI\VEN_1022&DEV_15E1
+%DEV%=Install, PCI\VEN_1022&DEV_148C
+%DEV%=Install, PCI\VEN_1022&DEV_14B5
+
+; ASMedia and others
+%DEV%=Install, PCI\VEN_1B21&DEV_2142
+%DEV%=Install, PCI\VEN_1B21&DEV_3241
+%DEV%=Install, PCI\VEN_1B21&DEV_3242
+
+[Install]
+AddReg=Dev_AddReg
+CopyFiles=DrvCopy
+
+[DrvCopy]
+imagxhci.sys,,,0x00000004
+
+[DestinationDirs]
+DrvCopy=12
+
+[SourceDisksNames]
+1=%DISK%
+
+[SourceDisksFiles]
+imagxhci.sys=1
+
+[Install.Services]
+AddService=imagxhci,2,Service
+
+[Service]
+DisplayName=%SVC%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\imagxhci.sys
+
+[Dev_AddReg]
+HKR,,DeviceInterfaceGUIDs,0x10000,"{A5DCBF10-6530-11D2-901F-00C04FB951ED}"
+
+[Strings]
+DISK="iMag Driver"
+MFG="iMag"
+DEV="Imag xHCI Controller (checkm8)"
+SVC="Imag xHCI Controller"

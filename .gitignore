@@ -1,0 +1,12 @@
+*.obj
+*.exe
+*.sys
+*.pdb
+*.ilk
+*.log
+*.zip
+*.cer
+*.pfx
+*.cat
+.vs/
+build/
