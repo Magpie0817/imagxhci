@@ -1,7 +1,11 @@
-# Third-party components
+# Third-party components (license notices)
 
-This repository embeds or derives from the following projects. Their licenses
-apply to the respective portions.
+This repository embeds firmware-side payload binaries and exploit parameters from
+the projects below. **They are not authors or contributors of this repository** —
+this file exists to satisfy their license terms.
+
+The driver itself (`src/`, `tool/xtest.c`, `inf/`, `scripts/`) contains no code
+from these projects.
 
 ## gaster — Apache-2.0
 

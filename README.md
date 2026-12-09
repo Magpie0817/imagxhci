@@ -153,12 +153,27 @@ test certificate — the scripts create one on first run.
 - `restore-usbxhci.ps1` puts the inbox driver back. If you cannot run it, boot
   into Safe Mode and use Device Manager.
 
-## Credits
+## Author
+
+**Magpie0817** — driver, tool, and everything in `src/`, `tool/xtest.c`, `inf/`
+and `scripts/`.
+
+## Acknowledgements
+
+This project would not exist without the work below. These are **reference
+implementations, not authors of this repository** — what was reused is limited to
+exploit parameters and payload binaries, and the license obligations are recorded
+separately in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 - [gaster](https://github.com/0x7ff/gaster) (Apache-2.0) — A6/A7 payloads and flow
-- [checkm8-a5](https://github.com/a1exdandy/checkm8-a5) (MIT) — A5 payloads and reference
+- [checkm8-a5](https://github.com/a1exdandy/checkm8-a5) (MIT) — A5 payloads
 - [iPwnder32](https://github.com/LukeZGD/iPwnder32) (GPL-3.0) — A7 parameters and payload generator
-- checkm8 by axi0mX
+- **checkm8** by axi0mX — the original bootrom exploit this whole line of work descends from
+
+No code from these projects was copied into the driver itself; the firmware-side
+payload blobs are embedded byte-for-byte and are attributed in `THIRD_PARTY.md`.
+
+## License
 
 ## License
 
