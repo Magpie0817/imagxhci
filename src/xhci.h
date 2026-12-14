@@ -201,8 +201,8 @@ NTSTATUS XhciReleasePort(PXHCI_CTRL c);
 
 /* 异步控制传输 + 取消（checkm8 的 leak / 长度测量） */
 NTSTATUS XhciSubmitCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
-                        PVOID buf, USHORT len, PULONG pcc);
+                        PVOID buf, USHORT len, USHORT dataLen, PULONG pcc);
 
 NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
-                       PVOID buf, USHORT len, USHORT dataLen, ULONG delayUs,
+                       PVOID buf, USHORT len, USHORT dataLen, ULONG setupDelayUs, ULONG delayUs,
                        PULONG pcc, PULONG psent, PULONG prestart);

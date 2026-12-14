@@ -35,6 +35,10 @@ static ULONG g_UseBsr = 0;   /* 0=BSR=0(真发SET_ADDRESS) 1=BSR=1(保持地址0
 #define IMAG_XHCI_ABORT   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x915, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IMAG_XHCI_BULK    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x916, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IMAG_XHCI_REBUILD CTL_CODE(FILE_DEVICE_UNKNOWN, 0x917, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IMAG_XHCI_STATS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x91B, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IMAG_XHCI_SETFLAGS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x918, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+extern BOOLEAN g_SkipResetEp;
 
 /* 异步传输 + 取消：checkm8 的 leak / 已发送长度测量都靠它 */
 typedef struct _XHCI_ASYNC_REQ {
@@ -44,6 +48,7 @@ typedef struct _XHCI_ASYNC_REQ {
     USHORT Index;
     USHORT Length;      /* SETUP 里声明的 wLength */
     USHORT DataLen;     /* 数据阶段实际长度，0 = 与 Length 相同 */
+    ULONG  SetupDelayUs; /* SETUP 与数据之间的间隙（模拟 Arduino 的软件开销） */
     ULONG  DelayUs;
     ULONG  OutCc;
     ULONG  OutSent;
@@ -150,7 +155,7 @@ static void SubmitInNoStatus(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val,
     p[4] = (UCHAR)(idx & 0xFF); p[5] = (UCHAR)(idx >> 8);
     p[6] = (UCHAR)(len & 0xFF); p[7] = (UCHAR)(len >> 8);
 
-    setup.Control = TRB_TYPE(TRB_TYPE_SETUP) | TRB_IDT | (3u << 16);
+    setup.Control = TRB_TYPE(TRB_TYPE_SETUP) | TRB_IDT | TRB_CH | (3u << 16);
     setup.Status  = 8;
 
     c->Ep0Ring[c->Ep0Idx].Param   = setup.Param;
@@ -428,7 +433,7 @@ port_done:
                     data = abuf;
                 }
                 st = XhciAsyncCtrl(&ctx->X, r->RequestType, r->Request, r->Value, r->Index,
-                                   data, r->Length, dl, r->DelayUs, &cc, &sent, &rst);
+                                   data, r->Length, dl, r->SetupDelayUs, r->DelayUs, &cc, &sent, &rst);
             }
             r->OutCc = cc;
             r->OutSent = sent;
@@ -460,18 +465,19 @@ port_done:
             static UCHAR sbuf[4096];
             PVOID data = NULL;
             ULONG cc = 0;
+            USHORT dlen = r->DataLen ? r->DataLen : r->Length;
 
-            if (r->Length > sizeof(sbuf)) { st = STATUS_BUFFER_TOO_SMALL; break; }
-            if (r->Length) {
+            if (dlen > sizeof(sbuf) || got < sizeof(*r)) { st = STATUS_BUFFER_TOO_SMALL; break; }
+            if (dlen) {
                 RtlZeroMemory(sbuf, sizeof(sbuf));
                 if ((r->RequestType & 0x80) == 0) {
-                    if (got < sizeof(*r) + r->Length) { st = STATUS_BUFFER_TOO_SMALL; break; }
-                    RtlCopyMemory(sbuf, (PUCHAR)in + sizeof(*r), r->Length);
+                    if (got < sizeof(*r) + dlen) { st = STATUS_BUFFER_TOO_SMALL; break; }
+                    RtlCopyMemory(sbuf, (PUCHAR)in + sizeof(*r), dlen);
                 }
                 data = sbuf;
             }
             XhciSubmitCtrl(&ctx->X, r->RequestType, r->Request, r->Value, r->Index,
-                           data, r->Length, &cc);
+                           data, r->Length, dlen, &cc);
             if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(req, sizeof(ULONG), &out, NULL)))
                 *(ULONG *)out = cc;
             WdfRequestCompleteWithInformation(req, STATUS_SUCCESS, sizeof(ULONG));
@@ -571,6 +577,38 @@ port_done:
             RtlCopyMemory(out, d6, sizeof(d6));
         WdfRequestCompleteWithInformation(req, STATUS_SUCCESS, sizeof(d6));
         return;
+    }
+
+    case IMAG_XHCI_STATS: {
+        /* 返回 {restart_ok, restart_fail, stopep_fail}。
+           a5x 每泄漏一次就会 restart 一次，这里的数字能直接说明
+           "EP0 到底有没有被复位干净"。 */
+        extern ULONG g_RestartOk, g_RestartFail, g_StopEpFail;
+        ULONG *o = NULL;
+        if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(req, 3 * sizeof(ULONG), &out, &got)) &&
+            got >= 3 * sizeof(ULONG)) {
+            o = (ULONG *)out;
+            o[0] = g_RestartOk;
+            o[1] = g_RestartFail;
+            o[2] = g_StopEpFail;
+            WdfRequestCompleteWithInformation(req, STATUS_SUCCESS, 3 * sizeof(ULONG));
+            return;
+        }
+        st = STATUS_BUFFER_TOO_SMALL;
+        break;
+    }
+
+    case IMAG_XHCI_SETFLAGS: {
+        ULONG f = 0;
+        if (NT_SUCCESS(WdfRequestRetrieveInputBuffer(req, sizeof(ULONG), &in, &got)) && got >= sizeof(ULONG)) {
+            f = *(ULONG *)in;
+            g_SkipResetEp = (f & 1) ? TRUE : FALSE;
+            st = STATUS_SUCCESS;
+            DbgPrint("ImagXhci: SkipResetEp=%u\n", g_SkipResetEp);
+        } else {
+            st = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
     }
 
     case IMAG_XHCI_REBUILD: {

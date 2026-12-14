@@ -1,6 +1,6 @@
 # Restore xHCI controller to inbox usbxhci (silent, for scheduled task)
 $ErrorActionPreference = "Continue"
-$log = "C:\Temp\p32\xhci\boot.log"
+$log = Join-Path $PSScriptRoot "boot.log"
 function Log($m) { $m | Out-File -FilePath $log -Append -Encoding UTF8 }
 
 try {

@@ -7,6 +7,18 @@ NTSTATUS XhciResetEp0(PXHCI_CTRL c);
 NTSTATUS XhciRecoverEp0(PXHCI_CTRL c);
 static ULONG XhciRestartEp0(PXHCI_CTRL c);
 
+/* 1 = 传输结束后不 Reset EP（保留主机侧数据 toggle）。
+   Arduino 的 send_out 从不重置端点，A5 的参考实现也从不重置；
+   而 Reset EP 会把主机 toggle 打回 DATA0，设备若还停在 DATA1 就会丢包。 */
+BOOLEAN g_SkipResetEp = FALSE;
+
+/* 诊断计数器：EP0 复位到底成不成功。
+   a5x 的 620 次泄漏，每条都会 Stop + Set TR Deq；
+   如果 restartFail 一直在涨，说明环根本没复位，后面所有传输都会超时。 */
+ULONG g_RestartOk   = 0;
+ULONG g_RestartFail = 0;
+ULONG g_StopEpFail  = 0;
+
 /* 中断器 0 的寄存器（相对 RTSOFF + 0x20） */
 #define IR0_IMAN     0x00
 #define IR0_ERSTSZ   0x08
@@ -666,6 +678,14 @@ NTSTATUS XhciAddressDeviceEx(PXHCI_CTRL c, ULONG useBsr)
         c->DevCtx->ep[0].dword[1] = (3u << 1) | (4u << 3) | ((maxpkt & 0xFFFF) << 16);
         KeMemoryBarrier();
     }
+
+    /* Address Device 之后显式把控制器的 EP0 出队指针拉回环首。
+       端口复位后紧接着发大包会 cc=27(Length Invalid)，而复位前不会 ——
+       症状与 XhciNoOp 里那个坑一致：软件索引归零了，控制器还停在旧位置，
+       于是它把 DATA TRB 当成 TD 的第一段（控制 TD 必须是 Setup 开头）→ Length Invalid。
+       BSR=1 那次还没分配地址，跳过；只在真正寻址后做。 */
+    if (!useBsr) XhciRecoverEp0(c);
+
     return STATUS_SUCCESS;
 }
 
@@ -890,6 +910,9 @@ NTSTATUS XhciControl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
             KeStallExecutionProcessor(50);
         }
         if (!got) {
+            /* 超时也必须把 EP0 收尾：否则它永远挂着一个未完成的 TD，
+               之后每条传输都超时。 */
+            XhciRestartEp0(c);
             c->LastEvtType = TRB_TYPE_TRANSFER_EVENT;
             if (pcc) *pcc = 0xFFFF0000u | c->LastEvtType;
             return STATUS_IO_TIMEOUT;
@@ -907,6 +930,11 @@ NTSTATUS XhciControl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
         if ((cc == CC_SUCCESS || cc == CC_SHORT_PACKET) && resid <= len) got = len - resid;
         RtlCopyMemory(buf, c->CtrlBuf, got);
     }
+    /* 同步路径以前从来不复位 EP0 —— 只要遇到一次 STALL（设备把端点挂了），
+       后续所有传输都"无事件超时"，而且永远恢复不了。
+       这就是 checkm8-a5 在 stall 之后彻底卡死的真正原因。 */
+    XhciRestartEp0(c);
+
     return (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
@@ -965,10 +993,10 @@ NTSTATUS XhciNoOp(PXHCI_CTRL c, PULONG pcc, PULONG pevtType)
  * 控制器级的 Stop Endpoint 做到。
  */
 NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
-                       PVOID buf, USHORT len, USHORT dataLen, ULONG delayUs,
+                       PVOID buf, USHORT len, USHORT dataLen, ULONG setupDelayUs, ULONG delayUs,
                        PULONG pcc, PULONG psent, PULONG prestart)
 {
-    TRB setup = {0}, data = {0}, evt = {0}, cmd = {0}, ce;
+    TRB setup = {0}, data = {0}, status = {0}, evt = {0}, cmd = {0}, ce;
     BOOLEAN in = (rt & 0x80) ? TRUE : FALSE;
     BOOLEAN got = FALSE;
     ULONG cc = 0, sent = 0;
@@ -990,8 +1018,10 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
     ULONG trt = (dlen == 0) ? 0 : (in ? 3 : 2);
     /* CH 必须置：规范要求 Setup TRB 后面还有数据阶段时 Chain=1，
        否则控制器把它当成一条独立 TD，后续数据 TRB 根本不执行 ——
-       表现就是 TD 立刻以 Stopped/Error 收尾、CtrlBuf 里一个字节都没有。 */
+       表现就是 TD 立刻以 Stopped/Error 收尾、CtrlBuf 里一个字节都没有。
+       （Linux xhci_queue_ctrl_tx 同样是 data_len > 0 时才置 CHAIN。） */
     setup.Control = TRB_TYPE(TRB_TYPE_SETUP) | TRB_IDT | (trt << 16);
+    if (dlen) setup.Control |= TRB_CH;
     setup.Status = 8;
 
     if (dlen) {
@@ -1002,6 +1032,16 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
 
     setupPhys = c->Ep0RingPhys + (ULONGLONG)c->Ep0Idx * sizeof(TRB);
     Ep0Push(c, setup, NULL);
+
+    /* SETUP 单独开门铃，等 setupDelayUs 再推数据。
+       参考实现（Arduino）在 SETUP 和 IN/OUT 之间有 ~12ms 的软件间隙，
+       设备侧可能依赖这个喘息时间；我们的控制器原本把两者连着推。 */
+    if (setupDelayUs && dlen) {
+        KeMemoryBarrier();
+        *(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4) = 1;
+        (void)*(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4);
+        KeStallExecutionProcessor(setupDelayUs);
+    }
 
     if (dlen) {
         if (!in && len > 0 && dlen > len) {
@@ -1014,7 +1054,7 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
             ULONG off;
             data.Param = c->CtrlBufPhys;
             data.Status = len;
-            data.Control = TRB_TYPE(TRB_TYPE_DATA) | c->Ep0Cycle;
+            data.Control = TRB_TYPE(TRB_TYPE_DATA) | TRB_CH | c->Ep0Cycle;
             dataPhys = c->Ep0RingPhys + (ULONGLONG)c->Ep0Idx * sizeof(TRB);
             c->Ep0Ring[c->Ep0Idx] = data;
             c->Ep0Idx = (c->Ep0Idx + 1) % RING_TRBS;
@@ -1025,19 +1065,28 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
                 if (n > 64) n = 64;            /* EP0 一个包最多 64 字节 */
                 extra.Param = c->CtrlBufPhys + off;
                 extra.Status = n;
-                extra.Control = TRB_TYPE(TRB_TYPE_DATA);
+                extra.Control = TRB_TYPE(TRB_TYPE_DATA) | TRB_CH;
                 Ep0Push(c, extra, NULL);
                 off += n;
             }
         } else {
             data.Param = c->CtrlBufPhys;
             data.Status = dlen;
-            data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0) | c->Ep0Cycle;
+            data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0) | TRB_CH | c->Ep0Cycle;
             dataPhys = c->Ep0RingPhys + (ULONGLONG)c->Ep0Idx * sizeof(TRB);
             c->Ep0Ring[c->Ep0Idx] = data;
             c->Ep0Idx = (c->Ep0Idx + 1) % RING_TRBS;
         }
     }
+
+    /* 状态阶段：xHCI 的一个 TD 必须由 SETUP + DATA + STATUS 组成。
+       缺 STATUS 时硬件根本不启动这条 TD —— 实测 sent=0、cc=27(Stopped-Length-Invalid)。
+       参考实现是 AVR 手工发包，可以"只发数据不发状态"；xHCI 做不到。
+       退而求其次：STATUS 也提交，但紧接着用 Stop Endpoint 中止它，
+       设备侧看到的仍是"数据收完了、状态阶段没完成"。 */
+    status.Control = TRB_TYPE(TRB_TYPE_STATUS) | TRB_IOC
+                   | ((len && in) ? 0 : TRB_DIR_IN);
+    Ep0Push(c, status, NULL);
 
     KeMemoryBarrier();
     *(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4) = 1;
@@ -1048,7 +1097,13 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
     /* 取消：Stop Endpoint（设备侧中止，等价 Linux 的 URB 取消） */
     cmd.Control = TRB_TYPE(TRB_TYPE_STOP_EP) | (1u << 16) | ((ULONG)c->SlotId << 24);
     CmdSend(c, &cmd);
-    EvtWaitCmd(c, &ce, 200);
+    if (NT_SUCCESS(EvtWaitCmd(c, &ce, 200))) {
+        ULONG scc = (ce.Status >> 24) & 0xFF;
+        /* 23 = Endpoint Not Running：没在跑，也算干净 */
+        if (scc != CC_SUCCESS && scc != 23) g_StopEpFail++;
+    } else {
+        g_StopEpFail++;
+    }
 
     /* 取这条 TD 的完成事件（Stop 会给出 Stopped / Stopped-Length-Invalid） */
     for (ULONG i = 0; i < 1000; i++) {
@@ -1107,27 +1162,29 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
    \u8bbe\u5907\u4fa7\u88ab\u6253\u65ad\u7684\u90a3\u6761\u4f20\u8f93\u624d\u80fd\u628a DFU \u4efb\u52a1\u7ed3\u6784\u6539\u574f\u3002
    \u6293\u5305\u91cc overwrite \u53d1\u51fa\u65f6 leak \u53ea\u6302\u4e86 281\u00b5s\uff08\u53d6\u6d88\u8d85\u65f6\u662f 1ms\uff09\u3002 */
 NTSTATUS XhciSubmitCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
-                        PVOID buf, USHORT len, PULONG pcc)
+                        PVOID buf, USHORT len, USHORT dataLen, PULONG pcc)
 {
     TRB setup = {0}, data = {0};
     PUCHAR p = (PUCHAR)&setup.Param;
     BOOLEAN in = (rt & 0x80) ? TRUE : FALSE;
+    USHORT dlen = dataLen ? dataLen : len;    /* 数据阶段实际长度 */
 
     if (!c || !c->Ep0Ring || !c->SlotId || !c->CtrlBuf) return STATUS_DEVICE_NOT_READY;
-    if (len > 4096) return STATUS_BUFFER_TOO_SMALL;
+    if (dlen > 4096 || len > 4096) return STATUS_BUFFER_TOO_SMALL;
 
     p[0] = rt; p[1] = req;
     p[2] = (UCHAR)(val & 0xFF); p[3] = (UCHAR)(val >> 8);
     p[4] = (UCHAR)(idx & 0xFF); p[5] = (UCHAR)(idx >> 8);
     p[6] = (UCHAR)(len & 0xFF); p[7] = (UCHAR)(len >> 8);
 
-    ULONG trt = (len == 0) ? 0 : (in ? 3 : 2);
+    ULONG trt = (dlen == 0) ? 0 : (in ? 3 : 2);
     setup.Control = TRB_TYPE(TRB_TYPE_SETUP) | TRB_IDT | (trt << 16);
+    if (dlen) setup.Control |= TRB_CH;        /* 后面还有数据阶段 */
     setup.Status = 8;
 
-    if (len) {
-        if (!in && buf) RtlCopyMemory(c->CtrlBuf, buf, len);
-        else RtlZeroMemory(c->CtrlBuf, len);
+    if (dlen) {
+        if (!in && buf) RtlCopyMemory(c->CtrlBuf, buf, dlen);
+        else RtlZeroMemory(c->CtrlBuf, dlen);
         KeMemoryBarrier();
     }
 
@@ -1136,11 +1193,25 @@ NTSTATUS XhciSubmitCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT id
     c->Ep0Ring[c->Ep0Idx].Control = setup.Control | c->Ep0Cycle;
     c->Ep0Idx = (c->Ep0Idx + 1) % RING_TRBS;
 
-    if (len) {
+    if (dlen) {
+        ULONG off;
+        /* 第一块正好 wLength（长度超过 wLength 的单个 TRB 会被硬件判 cc=27） */
         data.Param = c->CtrlBufPhys;
-        data.Status = len;
-        data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0);
+        data.Status = (dlen > len) ? len : dlen;
+        data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0) | TRB_CH;
         Ep0Push(c, data, NULL);
+
+        /* 溢出部分按 ≤64 字节逐块补，模拟 AVR 的 send_out 一包一发 */
+        for (off = len; off < dlen; ) {
+            TRB extra = {0};
+            ULONG n = dlen - off;
+            if (n > 64) n = 64;
+            extra.Param = c->CtrlBufPhys + off;
+            extra.Status = n;
+            extra.Control = TRB_TYPE(TRB_TYPE_DATA) | TRB_CH;
+            Ep0Push(c, extra, NULL);
+            off += n;
+        }
     }
 
     KeMemoryBarrier();
@@ -1160,13 +1231,24 @@ static ULONG XhciRestartEp0(PXHCI_CTRL c)
     TRB cmd = {0}, evt;
     NTSTATUS st;
 
+    /* 先 Stop Endpoint。上一笔 TD 可能是被中途掐断的（async 的 Stop 之后
+       控制器未必已经把它彻底收尾），此时端点仍在 Running，直接 Reset/SetTRDeq
+       会回 Context State Error，EP0 就永远卡在那条没完成的 TD 上 ——
+       表现是此后所有传输 0xFFFF0020 超时。 */
+    cmd.Param = 0;
+    cmd.Control = TRB_TYPE(TRB_TYPE_STOP_EP) | (1u << 16) | ((ULONG)c->SlotId << 24);
+    CmdSend(c, &cmd);
+    EvtWaitCmd(c, &evt, 100);
+
     for (ULONG attempt = 0; attempt < 3; attempt++) {
         ULONG cc2 = 0xFFFF;
 
-        cmd.Param = 0;
-        cmd.Control = TRB_TYPE(TRB_TYPE_RESET_EP) | (1u << 16) | ((ULONG)c->SlotId << 24);
-        CmdSend(c, &cmd);
-        EvtWaitCmd(c, &evt, 100);
+        if (!g_SkipResetEp) {
+            cmd.Param = 0;
+            cmd.Control = TRB_TYPE(TRB_TYPE_RESET_EP) | (1u << 16) | ((ULONG)c->SlotId << 24);
+            CmdSend(c, &cmd);
+            EvtWaitCmd(c, &evt, 100);
+        }
 
         cmd.Param = c->Ep0RingPhys | 1;
         cmd.Control = TRB_TYPE(TRB_TYPE_SET_TR_DEQ) | (1u << 16) | ((ULONG)c->SlotId << 24);
@@ -1179,6 +1261,7 @@ static ULONG XhciRestartEp0(PXHCI_CTRL c)
             c->Ep0Idx = 0;
             c->Ep0Cycle = 1;
             KeMemoryBarrier();
+            g_RestartOk++;
             return attempt;                 /* 0 = 一次成功 */
         }
         KeStallExecutionProcessor(200);
@@ -1188,6 +1271,7 @@ static ULONG XhciRestartEp0(PXHCI_CTRL c)
     c->Ep0Idx = 0;
     c->Ep0Cycle = 1;
     KeMemoryBarrier();
+    g_RestartFail++;
     return 3;                               /* 3 = 三次都失败 */
 }
 
