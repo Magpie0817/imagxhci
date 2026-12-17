@@ -17,21 +17,20 @@ restore scripts.
 
 ---
 
-## What xHCI cannot do (verified on hardware, not assumed)
+## xHCI capabilities and limits (verified on hardware)
 
-These are **hardware/spec limits**, not driver gaps. Each one was tested and the
-result is recorded here so nobody re-runs the experiment.
+These are **hardware/spec properties**, not driver gaps. Each entry was tested
+and the result is recorded here so nobody re-runs the experiment.
 
 | Wanted | Result |
 |---|---|
-| Send **more data than `wLength`** (the A5 overflow primitive) | ❌ Impossible. The controller truncates the data stage at `wLength`; extra DATA TRBs are never executed. Measured: 128 B requested over `wLength=64` → `sent=64`, unchanged at 4 / 12 / 20 ms windows. |
+| Send **more data than `wLength`** (the A5 overflow primitive) | ✅ **Supported.** xHCI 1.1 §4.11.2.2 lists "total size of the Data Stage TD is not equal to wLength" among the conditions the xHC **shall NOT check**; transfer lengths depend strictly on the TRB Length fields. A single Data Stage TRB may carry the whole payload. *(An earlier revision of this file claimed the controller truncates at `wLength` — that measurement was wrong: it computed `sent = wLength − resid` on a malformed TD that used several Data Stage TRBs and a Chain bit on the Setup TRB. See "A5 status" below.)* |
 | Send a **SETUP packet shorter than 8 bytes** (the usbliter8 primitive) | ❌ Impossible. The setup packet is embedded in the Setup TRB as a fixed 8-byte field. |
 | Send data **without a status stage** | ❌ One TD per endpoint is atomic: leaving a TD unfinished blocks every following TRB on that endpoint. |
 | Control inter-packet timing | ❌ The host controller pipelines packets; no software pacing. |
 
-Packet generation belongs to the host controller. Anything that has to violate
-the USB protocol needs a programmable USB host (RP2350 / Arduino / Facedancer),
-not a PC.
+Anything that has to depart from the USB protocol in ways the xHC does not
+support needs a programmable USB host (RP2350 / Arduino / Facedancer), not a PC.
 
 ---
 
@@ -42,29 +41,45 @@ not a PC.
 | **A4** | iPhone 4, iPod touch 4 | limera1n | ✅ works — driven through `irecovery`, not this driver |
 | **A6 / A6X** | iPhone 5 / 5c, iPad 4 | checkm8 | ✅ **works** — `PWND:[checkm8]` confirmed on iPhone5,4 |
 | **A7** | iPhone 5s, iPad Air, iPad mini 2 | checkm8 | 🚧 flow runs end-to-end (heap grooming, overwrite, payload accepted); blocked at an `EP0` halt that macOS clears automatically and Windows does not. Replaying a reference capture next (see below) |
-| **A5 / A5X** | iPhone 4S, iPad 2, iPad 3, iPod touch 5 | checkm8 | ❌ **not supported on PC** — the A5 variant depends on a heap overflow (data > `wLength`), which xHCI truncates. The PC-side route is closed; use an Arduino-class host for the community PoC |
+| **A5 / A5X** | iPhone 4S, iPad 2, iPad 3, iPod touch 5 | checkm8 | 🚧 **reopened 2026-12-17** — the "xHCI truncates at `wLength`" conclusion was withdrawn; driver TD / accounting fixes are in, full flow still under test |
 | **A8 – A11** | iPhone 6 … iPhone X | checkm8 | ⏳ not implemented (payload work outstanding) |
 | **A12 / A13 (S4/S5)** | iPhone XS/XR, iPhone 11 | usbliter8 | ❌ **out of scope** — requires sub-8-byte SETUP packets; needs RP2350 |
 
-### Why A5 is not supported here (investigation closed)
+### A5 status (reopened 2026-12-17)
 
-`checkm8-a5` overwrites the adjacent heap chunk by sending 128 bytes of data
-under a `wLength` of 64. On AVR that works because the firmware builds packets
-itself. On xHCI the controller enforces `wLength` and silently drops the excess,
-so the corruption never happens.
+`checkm8-a5` relies on sending 128 bytes of data under a `wLength` of 64 (and
+704 bytes under 640 for the payload). The earlier "xHCI truncates at `wLength`,
+A5 closed" conclusion was withdrawn:
 
-The rest of the A5 chain is fine and was reproduced on xHCI: 620 leaks,
-`no_leak(0x81)`, the 1664-byte transfer, and the payload transfer all complete.
-That work also exposed a host-side bug, now fixed: after a `STALL` the EP0 ring
-was not restarted, so every later transfer timed out (measured: 507 of 620 runs
-ended with Stop-EP failures before the fix).
+- xHCI 1.1 §4.11.2.2 says the xHC **shall NOT check** whether the total size of
+  the Data Stage TD equals `wLength`. Transfer length follows the TRB Length
+  fields strictly, and the note in the spec explicitly allows violating the
+  rule for non-compliant devices.
+- The old driver built illegal control TDs (Chain bit on the Setup TRB, several
+  Data Stage TRBs chained together) and computed `sent = wLength − resid`, which
+  reports 64 both when 128 bytes were sent and when only 64 were.
 
-The corrupting write itself is out of reach. Static analysis of the A5 bootrom
-(DFU/UPLOAD handling, descriptors, state machine, configuration, TEST_MODE)
-found no second bug reachable with well-formed control transfers (8-byte SETUP,
-data ≤ `wLength`, complete TD), so there is nothing else to build on. **A5 is
-therefore closed for this driver** and stays unsupported; reproducing the
-community PoC requires an Arduino + MAX3421E (or similar) USB host.
+What changed in the driver (1.0.0.76):
+
+- Setup Stage TRB has no Chain bit (bit 4 is RsvdZ); a control TD is
+  `Setup → single Data Stage TRB (length may exceed wLength) → Status`, all
+  pushed through `Ep0Push` (fixes EP0 ring wrap / Link TRB handling).
+- `sent = dlen − resid`; the raw residual is returned to `xtest`.
+- `xtest tdtest <port>` probes both directions. In clean DFU state, an IN
+  request with `wLength=64` and a 128-byte Data Stage TRB makes the controller
+  wait for the remaining 64 bytes (proof it honours TRB Length, not `wLength`);
+  an OUT 128/64 submits the first 64 bytes and the device NAKs the second,
+  because the heap-priming state is not there yet.
+- The `a5x` flow now issues a USB reset between `heap_feng_shui` →
+  `set_global_state` → `heap_occupation`, matching the reference main loop.
+
+Current status of the full A5 flow (iPod5,1 / 8942): stage 1 completes
+(620-leak heap feng-shui, `stall cc=6`, `no_leak cc=1`); the first transfer of
+stage 2 (`0x21/1 wLength=0x40`, 128 bytes) still times out (`0xFFFF0020`) and
+leaves EP0 unresponsive even after the stage reset. A complete successful
+reference trace (8942, ending in `Done!`) confirms every overflow packet is
+ACKed by the device once the heap state is primed, so the remaining gap is in
+the host-side sequence/timing around stage 2.
 
 ### A7: replaying a reference capture
 
@@ -101,7 +116,7 @@ as the USB host.
 
 ---
 
-## Recent driver work (2026-12-12 — 2026-12-14)
+## Recent driver work (2026-12-12 — 2026-12-17)
 
 EP0 recovery and control-transfer fixes (from the A5/A7 investigation):
 
@@ -110,8 +125,14 @@ EP0 recovery and control-transfer fixes (from the A5/A7 investigation):
   timed out — the real cause of the A5 stall deadlock.
 - `XhciRecoverEp0` after `Address Device` resyncs the controller dequeue pointer
   with the software ring index (stops `cc=27` Length Invalid after a port reset).
-- Setup TRB sets `CHAIN=1` when a data stage follows. Async control TDs now
-  include the STATUS TRB (without it the controller never starts the TD).
+- Control TD shape corrected (2026-12-17): the Setup TRB no longer sets the
+  Chain bit (bit 4 is RsvdZ); the data stage is a **single Data Stage TRB**
+  whose Length may exceed `wLength`; every EP0 TRB goes through `Ep0Push`, so
+  the ring wrap / Link TRB is handled. Async control TDs include the STATUS TRB.
+- `sent = dlen − resid` (was `wLength − resid`); `XHCI_CTRL` / `XHCI_ASYNC`
+  return the raw residual (`OutResid`), and `xtest tdtest` was added.
+- The `a5x` flow inserts USB resets between heap feng-shui → set global state →
+  heap occupation, matching the reference main loop.
 - Async requests take `SetupDelayUs` — a gap between the SETUP doorbell and the
   DATA doorbell, matching the ~12 ms software gap in the Arduino reference.
 - `XHCI_SUBMIT` accepts a data-stage length (`DataLen`) separate from `wLength`
@@ -129,8 +150,11 @@ EP0 recovery and control-transfer fixes (from the A5/A7 investigation):
 
 - `Stop Endpoint` must be issued **before** `Reset Endpoint` / `Set TR Dequeue`;
   otherwise both commands are rejected and `EP0` stays wedged on the unfinished TD.
-- Every TRB in a TD except the last needs `CH=1`. Missing it makes the
-  controller parse the DATA TRB as the head of a TD → `cc=27` Length Invalid.
+- For Normal TRB chains every TRB except the last needs `CH=1`. For control
+  transfers do **not** set `CH` on Setup / single Data Stage / Status TRBs:
+  Setup bit 4 is RsvdZ, and a one-TRB Data Stage TD is already the end of the
+  chain. Setting CH on the Setup TRB or chaining several Data Stage TRBs makes
+  the controller reject or mis-parse the TD.
 - After a port reset the first asynchronous transfer always fails once; a small
   throwaway transfer absorbs it.
 - `DFU_CLRSTATUS` is only legal in the DFU `ERROR` state. Sending it while the

@@ -199,10 +199,15 @@ typedef struct _XHCI_CTRL {
 /* 换端口前释放旧设备：禁插槽 + 复位旧端口（让设备回到地址 0） */
 NTSTATUS XhciReleasePort(PXHCI_CTRL c);
 
+/* 同步控制传输（dataLen 可 > wLength：xHCI 不检查 Data Stage 总长是否等于 wLength） */
+NTSTATUS XhciControl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
+                     PVOID buf, USHORT len, ULONG dataLen, ULONG timeoutMs,
+                     PULONG pcc, PULONG presid);
+
 /* 异步控制传输 + 取消（checkm8 的 leak / 长度测量） */
 NTSTATUS XhciSubmitCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
                         PVOID buf, USHORT len, USHORT dataLen, PULONG pcc);
 
 NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
                        PVOID buf, USHORT len, USHORT dataLen, ULONG setupDelayUs, ULONG delayUs,
-                       PULONG pcc, PULONG psent, PULONG prestart);
+                       PULONG pcc, PULONG psent, PULONG presid, PULONG prestart);

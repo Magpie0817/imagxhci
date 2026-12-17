@@ -801,12 +801,12 @@ static void Ep0Push(PXHCI_CTRL c, TRB t, PULONGLONG pPhys)
 }
 
 NTSTATUS XhciControl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
-                     PVOID buf, USHORT len, ULONG dataLen, ULONG timeoutMs, PULONG pcc)
+                     PVOID buf, USHORT len, ULONG dataLen, ULONG timeoutMs,
+                     PULONG pcc, PULONG presid)
 {
     TRB setup = {0}, data = {0}, status = {0}, evt;
     PUCHAR p = (PUCHAR)&setup.Param;
-    /* 溢出传输要拆成多个 Data TRB：0x680 / 64 = 26 个，留足余量 */
-    ULONGLONG tdPhys[48];
+    ULONGLONG tdPhys[8];
     ULONG tdN = 0;
 
     /* 必须先完成 Address Device：没有 EP0 环就等于没有端点，直接访问会蓝屏 */
@@ -845,46 +845,26 @@ NTSTATUS XhciControl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
         }
         KeMemoryBarrier();
 
-        if (!in && len > 0 && dataLen > len) {
-            /* ---- 溢出模式（A5 专用）----
-               设备按 SETUP 里的 wLength 分配接收缓冲，checkm8-a5 靠"多发一截"
-               让多余字节落进相邻堆块。xHCI 把整条控制传输当成一个 TD，
-               单个 Data TRB 超过 wLength 会被硬件判为非法（实测：无完成事件）。
-               拆开写就绕过了这条检查：第一个 TRB 刚好是 wLength，
-               设备正常收完；后面的 TRB 才是溢出的部分，硬件一个一个发。 */
-            ULONG off;
-            data.Param = c->CtrlBufPhys;
-            data.Status = len;
-            data.Control = TRB_TYPE(TRB_TYPE_DATA);
-            Ep0Push(c, data, &tdPhys[tdN++]);
-
-            for (off = len; off < dataLen && tdN < 44; ) {
-                ULONG n = dataLen - off;
-                if (n > 64) n = 64;          /* EP0 一个包最多 64 字节 */
-                data.Param = c->CtrlBufPhys + off;
-                data.Status = n;
-                data.Control = TRB_TYPE(TRB_TYPE_DATA);
-                Ep0Push(c, data, &tdPhys[tdN++]);
-                off += n;
-            }
-        } else {
-            data.Param = c->CtrlBufPhys;
-            data.Status = dataLen;
-            /* Data：不带 Chain，也**不设 ISP**。
-               ISP 会让控制器在短包处提前终止 TD、跳过状态阶段，那条 Status TRB
-               就留在环里没人消费。下一次传输先读到它的完成事件，于是出现
-               "cc=1 但 0 字节"的假成功（实测就是这样）。
-               不设 ISP 时，短包只是正常结束数据阶段，TD 照样走完状态阶段、
-               在 Status TRB 上给出唯一的一条完成事件，resid 里带真实长度。 */
-            data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0);
-            Ep0Push(c, data, &tdPhys[tdN++]);
-        }
+        /* 单条 Data Stage TD：长度直接取实际数据长度（可以 > wLength）。
+           xHCI 1.1 §4.11.2.2 明确写明 xHC shall NOT check
+           "total size of the Data Stage TD is not equal to wLength"，
+           传输长度完全由 TRB Length 决定。之前拆成多个 Data Stage TRB
+           反而违反 §6.4.1.2.2（Data Stage TD = Data Stage TRB + Normal TRB），
+           害得旧实验得出"硬件截断"的错误结论。 */
+        data.Param = c->CtrlBufPhys;
+        data.Status = dataLen;
+        /* Data：不带 Chain，也**不设 ISP**。
+           单 TRB 的 Data Stage TD 本来就是链尾（CH=0）。
+           ISP 会让控制器在短包处提前终止 TD、跳过状态阶段，
+           那条 Status TRB 就留在环里没人消费。 */
+        data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0);
+        Ep0Push(c, data, &tdPhys[tdN++]);
     }
 
     /* 状态阶段方向：有数据且是 IN 传输时状态阶段是 OUT，其余一律 IN。
        无数据也有状态阶段（IN），这条之前写漏了。 */
     status.Control = TRB_TYPE(TRB_TYPE_STATUS) | TRB_IOC
-                   | ((len && in) ? 0 : TRB_DIR_IN);
+                   | ((dataLen && in) ? 0 : TRB_DIR_IN);
     Ep0Push(c, status, &tdPhys[tdN++]);
 
     KeMemoryBarrier();
@@ -915,12 +895,15 @@ NTSTATUS XhciControl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
             XhciRestartEp0(c);
             c->LastEvtType = TRB_TYPE_TRANSFER_EVENT;
             if (pcc) *pcc = 0xFFFF0000u | c->LastEvtType;
+            if (presid) *presid = 0;
             return STATUS_IO_TIMEOUT;
         }
     }
 
     ULONG cc = (evt.Status >> 24) & 0xFF;
+    ULONG residRaw = evt.Status & 0xFFFFFF;
     if (pcc) *pcc = cc;
+    if (presid) *presid = residRaw;
 
     /* 传输结束后把 DMA 缓冲里的数据拷回调用者（IN 方向）。
        短包时 resid 是真实剩余量；失败时（如 STALL）resid 不可信，按 0 处理。 */
@@ -994,17 +977,18 @@ NTSTATUS XhciNoOp(PXHCI_CTRL c, PULONG pcc, PULONG pevtType)
  */
 NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
                        PVOID buf, USHORT len, USHORT dataLen, ULONG setupDelayUs, ULONG delayUs,
-                       PULONG pcc, PULONG psent, PULONG prestart)
+                       PULONG pcc, PULONG psent, PULONG presid, PULONG prestart)
 {
     TRB setup = {0}, data = {0}, status = {0}, evt = {0}, cmd = {0}, ce;
     BOOLEAN in = (rt & 0x80) ? TRUE : FALSE;
     BOOLEAN got = FALSE;
-    ULONG cc = 0, sent = 0;
-    ULONGLONG setupPhys, dataPhys = 0;
+    ULONG cc = 0, sent = 0, resid = 0;
+    ULONGLONG setupPhys = 0, dataPhys = 0;
     PUCHAR p = (PUCHAR)&setup.Param;
 
     USHORT dlen = dataLen ? dataLen : len;   /* 数据阶段实际长度 */
 
+    if (presid) *presid = 0;
     if (!c || !c->Ep0Ring || !c->SlotId || !c->CtrlBuf) return STATUS_DEVICE_NOT_READY;
     if (dlen > 4096) return STATUS_BUFFER_TOO_SMALL;
 
@@ -1016,12 +1000,9 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
     p[6] = (UCHAR)(len & 0xFF); p[7] = (UCHAR)(len >> 8);
 
     ULONG trt = (dlen == 0) ? 0 : (in ? 3 : 2);
-    /* CH 必须置：规范要求 Setup TRB 后面还有数据阶段时 Chain=1，
-       否则控制器把它当成一条独立 TD，后续数据 TRB 根本不执行 ——
-       表现就是 TD 立刻以 Stopped/Error 收尾、CtrlBuf 里一个字节都没有。
-       （Linux xhci_queue_ctrl_tx 同样是 data_len > 0 时才置 CHAIN。） */
+    /* Setup Stage TRB 的 bits 4:1 是 RsvdZ，没有 Chain 位（xHCI 1.1 Table 6-26）。
+       Setup / Data / Status 是三个彼此独立的 TD，靠环上顺序衔接。 */
     setup.Control = TRB_TYPE(TRB_TYPE_SETUP) | TRB_IDT | (trt << 16);
-    if (dlen) setup.Control |= TRB_CH;
     setup.Status = 8;
 
     if (dlen) {
@@ -1030,12 +1011,9 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
         KeMemoryBarrier();
     }
 
-    setupPhys = c->Ep0RingPhys + (ULONGLONG)c->Ep0Idx * sizeof(TRB);
-    Ep0Push(c, setup, NULL);
+    Ep0Push(c, setup, &setupPhys);
 
-    /* SETUP 单独开门铃，等 setupDelayUs 再推数据。
-       参考实现（Arduino）在 SETUP 和 IN/OUT 之间有 ~12ms 的软件间隙，
-       设备侧可能依赖这个喘息时间；我们的控制器原本把两者连着推。 */
+    /* SETUP 单独开门铃，等 setupDelayUs 再推数据。 */
     if (setupDelayUs && dlen) {
         KeMemoryBarrier();
         *(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4) = 1;
@@ -1044,48 +1022,20 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
     }
 
     if (dlen) {
-        if (!in && len > 0 && dlen > len) {
-            /* ---- 溢出模式（A5 overwrite 专用）----
-               单个 Data TRB 的长度超过 SETUP 里的 wLength 会被硬件判为非法，
-               表现是整条 TD 没有完成事件、数据一字节都不发（实测）。
-               必须拆开：第一块正好 wLength，后面按 ≤64 字节逐块补。
-               参考实现（Arduino）是 send_out 一包一发一握手，
-               拆 TRB 之后总线上的包序列和它完全一致。 */
-            ULONG off;
-            data.Param = c->CtrlBufPhys;
-            data.Status = len;
-            data.Control = TRB_TYPE(TRB_TYPE_DATA) | TRB_CH | c->Ep0Cycle;
-            dataPhys = c->Ep0RingPhys + (ULONGLONG)c->Ep0Idx * sizeof(TRB);
-            c->Ep0Ring[c->Ep0Idx] = data;
-            c->Ep0Idx = (c->Ep0Idx + 1) % RING_TRBS;
-
-            for (off = len; off < dlen; ) {
-                TRB extra = {0};
-                ULONG n = dlen - off;
-                if (n > 64) n = 64;            /* EP0 一个包最多 64 字节 */
-                extra.Param = c->CtrlBufPhys + off;
-                extra.Status = n;
-                extra.Control = TRB_TYPE(TRB_TYPE_DATA) | TRB_CH;
-                Ep0Push(c, extra, NULL);
-                off += n;
-            }
-        } else {
-            data.Param = c->CtrlBufPhys;
-            data.Status = dlen;
-            data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0) | TRB_CH | c->Ep0Cycle;
-            dataPhys = c->Ep0RingPhys + (ULONGLONG)c->Ep0Idx * sizeof(TRB);
-            c->Ep0Ring[c->Ep0Idx] = data;
-            c->Ep0Idx = (c->Ep0Idx + 1) % RING_TRBS;
-        }
+        /* 单条 Data Stage TRB，Length 取实际数据长度（可以 > wLength）。
+           xHCI §4.11.2.2 明确写着 xHC shall NOT check
+           "total size of the Data Stage TD is not equal to wLength"。
+           之前拆成多个 Data Stage TRB 反而违反 §6.4.1.2.2；
+           同时统一走 Ep0Push，修复旧代码手写环绕过回绕/Link TRB 的问题。 */
+        data.Param = c->CtrlBufPhys;
+        data.Status = dlen;
+        data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0);
+        Ep0Push(c, data, &dataPhys);
     }
 
-    /* 状态阶段：xHCI 的一个 TD 必须由 SETUP + DATA + STATUS 组成。
-       缺 STATUS 时硬件根本不启动这条 TD —— 实测 sent=0、cc=27(Stopped-Length-Invalid)。
-       参考实现是 AVR 手工发包，可以"只发数据不发状态"；xHCI 做不到。
-       退而求其次：STATUS 也提交，但紧接着用 Stop Endpoint 中止它，
-       设备侧看到的仍是"数据收完了、状态阶段没完成"。 */
+    /* 状态阶段（独立 TD）：OUT 数据/无数据 → IN；IN 数据 → OUT。 */
     status.Control = TRB_TYPE(TRB_TYPE_STATUS) | TRB_IOC
-                   | ((len && in) ? 0 : TRB_DIR_IN);
+                   | ((dlen && in) ? 0 : TRB_DIR_IN);
     Ep0Push(c, status, NULL);
 
     KeMemoryBarrier();
@@ -1129,9 +1079,13 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
 
     if (got) {
         cc = (evt.Status >> 24) & 0xFF;
-        ULONG resid = evt.Status & 0xFFFFFF;
-        if (cc == CC_SUCCESS || cc == CC_SHORT_PACKET || cc == 26 /*Stopped*/) {
-            if (resid <= len) sent = len - resid;
+        resid = evt.Status & 0xFFFFFF;
+        /* sent 必须相对 **数据阶段实际长度 dlen** 算，不能拿 wLength(len) 算：
+           旧算法 len-resid 在 dlen=128/len=64、resid=0 时会得出 64，
+           把"全发完了"误读成"只发了 wLength"。 */
+        if (cc == CC_SUCCESS || cc == CC_SHORT_PACKET || cc == CC_STOPPED) {
+            if (dlen && resid <= dlen) sent = dlen - resid;
+            else sent = 0;
         }
     } else {
         cc = 0xFFFF0000u | c->LastEvtType;
@@ -1153,6 +1107,7 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
 
     if (pcc) *pcc = cc;
     if (psent) *psent = sent;
+    if (presid) *presid = resid;
     return STATUS_SUCCESS;
 }
 
@@ -1178,8 +1133,9 @@ NTSTATUS XhciSubmitCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT id
     p[6] = (UCHAR)(len & 0xFF); p[7] = (UCHAR)(len >> 8);
 
     ULONG trt = (dlen == 0) ? 0 : (in ? 3 : 2);
+    /* Setup / Data 都不带 Chain：Setup Stage TRB 的 bit4 是 RsvdZ；
+       单 TRB 的 Data Stage TD 本身就是链尾。 */
     setup.Control = TRB_TYPE(TRB_TYPE_SETUP) | TRB_IDT | (trt << 16);
-    if (dlen) setup.Control |= TRB_CH;        /* 后面还有数据阶段 */
     setup.Status = 8;
 
     if (dlen) {
@@ -1188,30 +1144,14 @@ NTSTATUS XhciSubmitCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT id
         KeMemoryBarrier();
     }
 
-    c->Ep0Ring[c->Ep0Idx].Param = setup.Param;
-    c->Ep0Ring[c->Ep0Idx].Status = setup.Status;
-    c->Ep0Ring[c->Ep0Idx].Control = setup.Control | c->Ep0Cycle;
-    c->Ep0Idx = (c->Ep0Idx + 1) % RING_TRBS;
+    Ep0Push(c, setup, NULL);
 
     if (dlen) {
-        ULONG off;
-        /* 第一块正好 wLength（长度超过 wLength 的单个 TRB 会被硬件判 cc=27） */
+        /* 单条 Data Stage TRB，Length = 实际数据长度（可 > wLength） */
         data.Param = c->CtrlBufPhys;
-        data.Status = (dlen > len) ? len : dlen;
-        data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0) | TRB_CH;
+        data.Status = dlen;
+        data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0);
         Ep0Push(c, data, NULL);
-
-        /* 溢出部分按 ≤64 字节逐块补，模拟 AVR 的 send_out 一包一发 */
-        for (off = len; off < dlen; ) {
-            TRB extra = {0};
-            ULONG n = dlen - off;
-            if (n > 64) n = 64;
-            extra.Param = c->CtrlBufPhys + off;
-            extra.Status = n;
-            extra.Control = TRB_TYPE(TRB_TYPE_DATA) | TRB_CH;
-            Ep0Push(c, extra, NULL);
-            off += n;
-        }
     }
 
     KeMemoryBarrier();

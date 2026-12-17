@@ -54,6 +54,7 @@ typedef struct _XHCI_ASYNC_REQ {
     ULONG  OutSent;
     ULONG  OutNt;
     ULONG  OutRestart;
+    ULONG  OutResid;        /* Transfer Event 原始 residual（诊断：sent = dlen - resid） */
     ULONG  OutData[4];      /* 数据阶段收到的前 16 字节，诊断用 */
 } XHCI_ASYNC_REQ;
 
@@ -67,6 +68,7 @@ typedef struct _XHCI_CTRL_REQ {
     ULONG  OutCc;
     ULONG  OutNt;
     ULONG  DataLen;    /* 数据阶段实际长度；0 = 与 Length 相同（A5 溢出用） */
+    ULONG  OutResid;   /* Transfer Event 原始 residual */
 } XHCI_CTRL_REQ;
 
 typedef struct _XHCI_LEAK_REQ {
@@ -332,7 +334,7 @@ port_done:
         }
         {
             XHCI_CTRL_REQ *r = (XHCI_CTRL_REQ *)in;
-            ULONG cc = 0, outLen = 0;
+            ULONG cc = 0, outLen = 0, resid = 0;
 
             /* METHOD_BUFFERED 下输入/输出是同一块系统缓冲区，而 r 就住在这块内存里。
                必须用独立的临时缓冲区做 DMA，否则设备回来的数据会被 r 自己覆盖。
@@ -365,7 +367,7 @@ port_done:
                 int tries = 0;
                 for (;;) {
                     st = XhciControl(&ctx->X, r->RequestType, r->Request, r->Value, r->Index,
-                                     data, r->Length, dlen, r->TimeoutMs ? r->TimeoutMs : 100, &cc);
+                                     data, r->Length, dlen, r->TimeoutMs ? r->TimeoutMs : 100, &cc, &resid);
                     if (NT_SUCCESS(st) && (cc == 1 || cc == 13)) break;   /* Success / Short Packet */
                     /* STALL 是设备明确的答复，但 EP0 会停在 Halted，
                        必须立刻清 halt，否则下一条请求根本不会执行
@@ -399,6 +401,7 @@ port_done:
             if ((r->RequestType & 0x80) && r->Length) outLen = r->Length;
             r->OutCc = cc;
             r->OutNt = (ULONG)st;
+            r->OutResid = resid;
 
             /* 输出布局: [XHCI_CTRL_REQ][数据...]。状态写在头部，
                数据从 sizeof(*r) 开始 —— 两者不能重叠。 */
@@ -419,7 +422,7 @@ port_done:
             XHCI_ASYNC_REQ *r = (XHCI_ASYNC_REQ *)in;
             static UCHAR abuf[4096];
             PVOID data = NULL;
-            ULONG cc = 0, sent = 0, rst = 0;
+            ULONG cc = 0, sent = 0, resid = 0, rst = 0;
 
             {
                 USHORT dl = r->DataLen ? r->DataLen : r->Length;
@@ -433,12 +436,13 @@ port_done:
                     data = abuf;
                 }
                 st = XhciAsyncCtrl(&ctx->X, r->RequestType, r->Request, r->Value, r->Index,
-                                   data, r->Length, dl, r->SetupDelayUs, r->DelayUs, &cc, &sent, &rst);
+                                   data, r->Length, dl, r->SetupDelayUs, r->DelayUs, &cc, &sent, &resid, &rst);
             }
             r->OutCc = cc;
             r->OutSent = sent;
             r->OutNt = (ULONG)st;
             r->OutRestart = rst;
+            r->OutResid = resid;
             RtlZeroMemory(r->OutData, sizeof(r->OutData));
             if (data) RtlCopyMemory(r->OutData, abuf, sizeof(r->OutData));
             if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(req, sizeof(*r), &out, NULL)))
