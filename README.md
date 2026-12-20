@@ -74,12 +74,18 @@ What changed in the driver (1.0.0.76):
   `set_global_state` → `heap_occupation`, matching the reference main loop.
 
 Current status of the full A5 flow (iPod5,1 / 8942): stage 1 completes
-(620-leak heap feng-shui, `stall cc=6`, `no_leak cc=1`); the first transfer of
-stage 2 (`0x21/1 wLength=0x40`, 128 bytes) still times out (`0xFFFF0020`) and
-leaves EP0 unresponsive even after the stage reset. A complete successful
-reference trace (8942, ending in `Done!`) confirms every overflow packet is
-ACKed by the device once the heap state is primed, so the remaining gap is in
-the host-side sequence/timing around stage 2.
+(620-leak heap feng-shui, `stall cc=6`, `no_leak cc=1`); stage 2 reaches
+`state=5` either with the reference's 128-byte packet or with a compliant
+single 64-byte packet (the ROM's DFU callback writes `state=5` and discards the
+second packet when `G_BUF` is zero, so both forms end in the same state).
+Driver 1.0.0.77/78 adds split data stages and a no-status async TD (see below)
+for matching the `a5mate` reference sequence; the 0xCC overwrite packet was
+observed being written into the stale buffer (`sent=128`) when it is issued
+after the `hs3000` warm-up. The flow still does not reach PWND: after the
+stage-2 → stage-3 USB reset the device reports `state=5` instead of 7, and the
+payload stage is not accepted. Next step is a per-packet capture of the
+original Arduino `checkm8-a5` sketch (waiting for replacement USB Host Shield
+hardware).
 
 ### A7: replaying a reference capture
 
@@ -116,9 +122,21 @@ as the USB host.
 
 ---
 
-## Recent driver work (2026-12-12 — 2026-12-17)
+## Recent driver work (2026-12-12 — 2026-12-19)
 
 EP0 recovery and control-transfer fixes (from the A5/A7 investigation):
+
+- Async control requests accept `SplitLen` / `SplitDelayUs` (1.0.0.77): the
+  data stage can be split into a Data Stage TRB (`CH=1`) followed by a Normal
+  TRB, with a pause between the two doorbells (partially-formed TD
+  experiments; `xtest splitest`).
+- `XHCI_ASYNC_REQ.NoStatus` (1.0.0.78): submit the Data Stage TRB with `IOC` and
+  no Status TRB, so `xtest` can issue raw SETUP + OUT bursts without a status
+  stage (as the Arduino reference does in stage 3) and collect the result via
+  Transfer Event or Stop Endpoint.
+- `xtest a5x` gained raw stage-3 steps `ovr` / `payr` (no-status overwrite and
+  payload transfers) and timing switches `A5X_SETTLE_MS`, `A5X_RESET_WAIT_MS`.
+- `inf`: DriverVer 1.0.0.78.
 
 - Synchronous control transfers now restart EP0 after every transfer and on
   timeout. Previously a single `STALL` left EP0 wedged and every later transfer

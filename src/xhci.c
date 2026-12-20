@@ -977,6 +977,7 @@ NTSTATUS XhciNoOp(PXHCI_CTRL c, PULONG pcc, PULONG pevtType)
  */
 NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
                        PVOID buf, USHORT len, USHORT dataLen, ULONG setupDelayUs, ULONG delayUs,
+                       ULONG splitLen, ULONG splitDelayUs, ULONG noStatus,
                        PULONG pcc, PULONG psent, PULONG presid, PULONG prestart)
 {
     TRB setup = {0}, data = {0}, status = {0}, evt = {0}, cmd = {0}, ce;
@@ -1022,21 +1023,53 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
     }
 
     if (dlen) {
-        /* 单条 Data Stage TRB，Length 取实际数据长度（可以 > wLength）。
-           xHCI §4.11.2.2 明确写着 xHC shall NOT check
-           "total size of the Data Stage TD is not equal to wLength"。
-           之前拆成多个 Data Stage TRB 反而违反 §6.4.1.2.2；
-           同时统一走 Ep0Push，修复旧代码手写环绕过回绕/Link TRB 的问题。 */
-        data.Param = c->CtrlBufPhys;
-        data.Status = dlen;
-        data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0);
-        Ep0Push(c, data, &dataPhys);
+        if (splitLen > 0 && splitLen < dlen) {
+            /* ---- 分段数据阶段（复刻 Arduino 的包间延迟）----
+               Data Stage TRB 只写前 splitLen 字节（CH=1，表示后面还有），
+               敲门铃让 xHC 先发这一段；此时环上下一格还没写（cycle 不匹配），
+               xHC 取不到下一个 TRB 就会停在那里等。软件延时 splitDelayUs 后
+               再补 Normal TRB（余下字节，CH=0）和 Status TRB，再次敲门铃，
+               xHC 接着发剩余包。等价于参考里两包之间 400~1800µs 的软件间隔。 */
+            TRB norm = {0};
+            data.Param = c->CtrlBufPhys;
+            data.Status = (USHORT)splitLen;
+            data.Control = TRB_TYPE(TRB_TYPE_DATA) | TRB_CH | (in ? TRB_DIR_IN : 0);
+            Ep0Push(c, data, &dataPhys);
+
+            KeMemoryBarrier();
+            *(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4) = 1;
+            (void)*(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4);
+            if (splitDelayUs) KeStallExecutionProcessor(splitDelayUs);
+
+            norm.Param = c->CtrlBufPhys + splitLen;
+            norm.Status = (USHORT)(dlen - splitLen);
+            norm.Control = TRB_TYPE(TRB_TYPE_NORMAL) | (in ? TRB_DIR_IN : 0)
+                           | (noStatus ? TRB_IOC : 0);
+            Ep0Push(c, norm, NULL);
+        } else {
+            /* 单条 Data Stage TRB，Length 取实际数据长度（可以 > wLength）。
+               xHCI §4.11.2.2 明确写着 xHC shall NOT check
+               "total size of the Data Stage TD is not equal to wLength"。
+               之前拆成多个 Data Stage TRB 反而违反 §6.4.1.2.2；
+               同时统一走 Ep0Push，修复旧代码手写环绕过回绕/Link TRB 的问题。 */
+            data.Param = c->CtrlBufPhys;
+            data.Status = dlen;
+            data.Control = TRB_TYPE(TRB_TYPE_DATA) | (in ? TRB_DIR_IN : 0)
+                           | (noStatus ? TRB_IOC : 0);
+            Ep0Push(c, data, &dataPhys);
+        }
     }
 
-    /* 状态阶段（独立 TD）：OUT 数据/无数据 → IN；IN 数据 → OUT。 */
-    status.Control = TRB_TYPE(TRB_TYPE_STATUS) | TRB_IOC
-                   | ((dlen && in) ? 0 : TRB_DIR_IN);
-    Ep0Push(c, status, NULL);
+    /* 状态阶段（独立 TD）：OUT 数据/无数据 → IN；IN 数据 → OUT。
+       noStatus=1 时不写 Status TRB（a5mate/Arduino 的 raw OUT 流：
+       SETUP → 数据包 → 直接下一条 SETUP，不补 status）。数据 TD 带 IOC，
+       xHC 在数据包全部 ACK 后直接给 Transfer Event；超长数据的最后一包被
+       NAK 时由下面的 Stop 取消并返回 resid。 */
+    if (!noStatus) {
+        status.Control = TRB_TYPE(TRB_TYPE_STATUS) | TRB_IOC
+                       | ((dlen && in) ? 0 : TRB_DIR_IN);
+        Ep0Push(c, status, NULL);
+    }
 
     KeMemoryBarrier();
     *(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4) = 1;

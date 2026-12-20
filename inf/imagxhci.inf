@@ -4,7 +4,7 @@ Class=USB
 ClassGuid={36FC9E60-C465-11CF-8056-444553540000}
 Provider=%MFG%
 CatalogFile=imagxhci.cat
-DriverVer=12/17/2026,1.0.0.76
+DriverVer=12/19/2026,1.0.0.78
 
 [Manufacturer]
 %MFG%=DeviceList,NTamd64

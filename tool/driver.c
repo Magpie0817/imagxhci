@@ -56,6 +56,9 @@ typedef struct _XHCI_ASYNC_REQ {
     ULONG  OutRestart;
     ULONG  OutResid;        /* Transfer Event 原始 residual（诊断：sent = dlen - resid） */
     ULONG  OutData[4];      /* 数据阶段收到的前 16 字节，诊断用 */
+    ULONG  SplitLen;        /* >0：数据阶段在 SplitLen 字节处分段，两段之间停 SplitDelayUs */
+    ULONG  SplitDelayUs;
+    ULONG  NoStatus;        /* 1=不写 Status TRB（raw OUT 流：发完数据就停/续下一条 SETUP） */
 } XHCI_ASYNC_REQ;
 
 typedef struct _XHCI_CTRL_REQ {
@@ -436,7 +439,9 @@ port_done:
                     data = abuf;
                 }
                 st = XhciAsyncCtrl(&ctx->X, r->RequestType, r->Request, r->Value, r->Index,
-                                   data, r->Length, dl, r->SetupDelayUs, r->DelayUs, &cc, &sent, &resid, &rst);
+                                   data, r->Length, dl, r->SetupDelayUs, r->DelayUs,
+                                   r->SplitLen, r->SplitDelayUs, r->NoStatus,
+                                   &cc, &sent, &resid, &rst);
             }
             r->OutCc = cc;
             r->OutSent = sent;

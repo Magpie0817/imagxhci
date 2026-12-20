@@ -210,4 +210,5 @@ NTSTATUS XhciSubmitCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT id
 
 NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
                        PVOID buf, USHORT len, USHORT dataLen, ULONG setupDelayUs, ULONG delayUs,
+                       ULONG splitLen, ULONG splitDelayUs, ULONG noStatus,
                        PULONG pcc, PULONG psent, PULONG presid, PULONG prestart);
