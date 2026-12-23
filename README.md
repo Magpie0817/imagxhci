@@ -73,19 +73,23 @@ What changed in the driver (1.0.0.76):
 - The `a5x` flow now issues a USB reset between `heap_feng_shui` →
   `set_global_state` → `heap_occupation`, matching the reference main loop.
 
-Current status of the full A5 flow (iPod5,1 / 8942): stage 1 completes
-(620-leak heap feng-shui, `stall cc=6`, `no_leak cc=1`); stage 2 reaches
-`state=5` either with the reference's 128-byte packet or with a compliant
-single 64-byte packet (the ROM's DFU callback writes `state=5` and discards the
-second packet when `G_BUF` is zero, so both forms end in the same state).
-Driver 1.0.0.77/78 adds split data stages and a no-status async TD (see below)
-for matching the `a5mate` reference sequence; the 0xCC overwrite packet was
-observed being written into the stale buffer (`sent=128`) when it is issued
-after the `hs3000` warm-up. The flow still does not reach PWND: after the
-stage-2 → stage-3 USB reset the device reports `state=5` instead of 7, and the
-payload stage is not accepted. Next step is a per-packet capture of the
-original Arduino `checkm8-a5` sketch (waiting for replacement USB Host Shield
-hardware).
+Current status of the full A5 flow (iPod5,1 / 8942, updated 2026-12-23):
+stage 1 completes (620-leak heap feng-shui, `stall cc=6`, `no_leak` NAK);
+stage 2 reaches `state=5` after the compliant 0x40 DNLOAD, ZLP -> `state=6`,
+two GET_STATUS calls report `6 -> 7` and advance to `state=8`, then the
+`0x680` DNLOAD is sent partially (25 packets = `0x640`, no status stage) and
+the port is reset. Stage 3 issues the no-leak request, the 64-byte overwrite
+(`ovr`, no 0xCC pre-packet because xHC sends DATA1 first) and the 640-byte
+payload (`payp`); both are accepted (`sent=64/640`, `cc=1`, `resid=0`). In the
+ROM the overwritten object is a 0x40-byte heap block holding a
+`usb_device_io_request` (TLSF header + callback at object+0x14); the write
+lands at `old io_buffer + K*0x40` where K is the number of partial packets
+(and the payload is copied to `0x34000000 + (K+1)*0x40`). Scanning K=0..31
+(plus a `GET_DESCRIPTOR(device)` pre-request variant) still yields no PWND
+marker, so the heap layout / pending-request placement still differs from
+the Arduino reference. `xtest` gained `pwnchk`, `a5try`, the raw `ovrp` /
+`payp` steps, and the `A5X_TRY_K` / `A5X_TRY_P` parameterized full-round flow
+(K=0 uses a SETUP-only submission via `IMAG_XHCI_LEAK`).
 
 ### A7: replaying a reference capture
 
@@ -122,7 +126,7 @@ as the USB host.
 
 ---
 
-## Recent driver work (2026-12-12 — 2026-12-19)
+## Recent driver work (2026-12-12 — 2026-12-23)
 
 EP0 recovery and control-transfer fixes (from the A5/A7 investigation):
 
@@ -137,6 +141,14 @@ EP0 recovery and control-transfer fixes (from the A5/A7 investigation):
 - `xtest a5x` gained raw stage-3 steps `ovr` / `payr` (no-status overwrite and
   payload transfers) and timing switches `A5X_SETTLE_MS`, `A5X_RESET_WAIT_MS`.
 - `inf`: DriverVer 1.0.0.78.
+
+- A5 parameterized scan (2026-12-23): `xtest` adds `pwnchk` (reads
+  `iSerialNumber` and the string descriptor), `a5try`, raw stage-3 steps
+  `ovrp` / `payp` (single DATA1 overwrite/payload with no status stage),
+  and a full-round `a5x` flow selected by `A5X_TRY_K` / `A5X_TRY_P`
+  (self-heal -> stage 1 -> parameterized stage 2/3 -> trigger reset;
+  K=0 falls back to a SETUP-only submission via `IMAG_XHCI_LEAK`).
+
 
 - Synchronous control transfers now restart EP0 after every transfer and on
   timeout. Previously a single `STALL` left EP0 wedged and every later transfer
