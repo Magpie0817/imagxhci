@@ -42,7 +42,7 @@ support needs a programmable USB host (RP2350 / Arduino / Facedancer), not a PC.
 | **A6 / A6X** | iPhone 5 / 5c, iPad 4 | checkm8 | ✅ **works** — `PWND:[checkm8]` confirmed on iPhone5,4 |
 | **A7** | iPhone 5s, iPad Air, iPad mini 2 | checkm8 | 🚧 flow runs end-to-end (heap grooming, overwrite, payload accepted); blocked at an `EP0` halt that macOS clears automatically and Windows does not. Replaying a reference capture next (see below) |
 | **A5 / A5X** | iPhone 4S, iPad 2, iPad 3, iPod touch 5 | checkm8 | 🚧 **reopened 2026-12-17** — the "xHCI truncates at `wLength`" conclusion was withdrawn; driver TD / accounting fixes are in, full flow still under test |
-| **A8 – A11** | iPhone 6 … iPhone X | checkm8 | ⏳ not implemented (payload work outstanding) |
+| **A8 – A11** | iPhone 6 … iPhone X | checkm8 | ⏳ A11 (T8015) work started 2026-12-24 (see below) |
 | **A12 / A13 (S4/S5)** | iPhone XS/XR, iPhone 11 | usbliter8 | ❌ **out of scope** — requires sub-8-byte SETUP packets; needs RP2350 |
 
 ### A5 status (reopened 2026-12-17)
@@ -73,7 +73,7 @@ What changed in the driver (1.0.0.76):
 - The `a5x` flow now issues a USB reset between `heap_feng_shui` →
   `set_global_state` → `heap_occupation`, matching the reference main loop.
 
-Current status of the full A5 flow (iPod5,1 / 8942, updated 2026-12-23):
+Current status of the full A5 flow (iPod5,1 / 8942, updated 2026-12-24):
 stage 1 completes (620-leak heap feng-shui, `stall cc=6`, `no_leak` NAK);
 stage 2 reaches `state=5` after the compliant 0x40 DNLOAD, ZLP -> `state=6`,
 two GET_STATUS calls report `6 -> 7` and advance to `state=8`, then the
@@ -86,10 +86,36 @@ ROM the overwritten object is a 0x40-byte heap block holding a
 lands at `old io_buffer + K*0x40` where K is the number of partial packets
 (and the payload is copied to `0x34000000 + (K+1)*0x40`). Scanning K=0..31
 (plus a `GET_DESCRIPTOR(device)` pre-request variant) still yields no PWND
-marker, so the heap layout / pending-request placement still differs from
-the Arduino reference. `xtest` gained `pwnchk`, `a5try`, the raw `ovrp` /
-`payp` steps, and the `A5X_TRY_K` / `A5X_TRY_P` parameterized full-round flow
-(K=0 uses a SETUP-only submission via `IMAG_XHCI_LEAK`).
+marker.
+
+Follow-up experiments (2026-12-24):
+
+- **MPS / pending request placement is ruled out.** With the `hs` step made
+  observable (a real async IN), the device does serve the queued
+  `GET_DESCRIPTOR(0x81)` request: `sent=64 data=A6 03 43 00` (the 166-byte
+  serial string descriptor). So EP0 IN requests do enter the endpoint queue
+  and `queue+4` (MPS) is non-zero.
+- **24-byte short overwrite (`A5X_TRY_SHORT=24`).** Instead of writing a
+  0x40 block header this writes the request object body (callback at +0x14).
+  The short packet cleanly ends the data stage (the following 640-byte
+  payload is still accepted), but every K tried (25/24/26/23/22/27/21/29)
+  ends with the device wedged instead of alive. A control run with the
+  callback set to 0 (`A5X_TRY_CB0=1`) wedges the device the same way, so the
+  write does not hit a pending request's +0x14 callback -- the "0x20
+  block-header phase mismatch" hypothesis is doubtful.
+- **Timing aligned with the reference sketch:** `A5X_RAW_NOLEAK=1` (the
+  stage-1 `no_leak` becomes a single raw SETUP+IN64 with no retry loop),
+  `A5X_BIG_WAIT_MS=3` (reset right after the partial big transfer instead of
+  60 ms) and `A5X_PRE_GETDESC=1` (one `GET_DESCRIPTOR(device, 18)` before
+  stage 1). With these, the 64-byte overwrite scan was restarted from K=25
+  (K=25/24 clean rounds, still no PWND).
+- Next: wait for the replacement USB Host Shield as a hardware reference;
+  A11 work has started in parallel (below).
+### A11 (T8015): planning the checkm8 flow
+
+Work on iPhone 8 Plus (T8015) started 2026-12-24. Next step: capture a
+reference checkm8 run on a Windows host with USBPcap (pwned DFU only), then
+port the sequence to a new `xtest a11` command.
 
 ### A7: replaying a reference capture
 
@@ -126,7 +152,7 @@ as the USB host.
 
 ---
 
-## Recent driver work (2026-12-12 — 2026-12-23)
+## Recent driver work (2026-12-12 — 2026-12-24)
 
 EP0 recovery and control-transfer fixes (from the A5/A7 investigation):
 
@@ -148,6 +174,12 @@ EP0 recovery and control-transfer fixes (from the A5/A7 investigation):
   and a full-round `a5x` flow selected by `A5X_TRY_K` / `A5X_TRY_P`
   (self-heal -> stage 1 -> parameterized stage 2/3 -> trigger reset;
   K=0 falls back to a SETUP-only submission via `IMAG_XHCI_LEAK`).
+
+- A5 follow-up experiments (2026-12-24): `xtest` adds `A5X_TRY_SHORT=n`
+  (n-byte short overwrite that ends the data stage early), `A5X_TRY_CB0`
+  (callback=0 control), an observable async `hs` step (prints cc/sent/data),
+  `A5X_RAW_NOLEAK=1` (single raw SETUP+IN `no_leak` in stage 1) and
+  `A5X_BIG_WAIT_MS=3` (short reset delay after the partial big transfer).
 
 
 - Synchronous control transfers now restart EP0 after every transfer and on
