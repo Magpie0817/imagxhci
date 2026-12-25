@@ -42,7 +42,7 @@ support needs a programmable USB host (RP2350 / Arduino / Facedancer), not a PC.
 | **A6 / A6X** | iPhone 5 / 5c, iPad 4 | checkm8 | ✅ **works** — `PWND:[checkm8]` confirmed on iPhone5,4 |
 | **A7** | iPhone 5s, iPad Air, iPad mini 2 | checkm8 | 🚧 flow runs end-to-end (heap grooming, overwrite, payload accepted); blocked at an `EP0` halt that macOS clears automatically and Windows does not. Replaying a reference capture next (see below) |
 | **A5 / A5X** | iPhone 4S, iPad 2, iPad 3, iPod touch 5 | checkm8 | 🚧 **reopened 2026-12-17** — the "xHCI truncates at `wLength`" conclusion was withdrawn; driver TD / accounting fixes are in, full flow still under test |
-| **A8 – A11** | iPhone 6 … iPhone X | checkm8 | ⏳ A11 (T8015) work started 2026-12-24 (see below) |
+| **A8 – A11** | iPhone 6 … iPhone X | checkm8 | 🚧 gaster checkm8 flow ported to `xtest apwn` (A8/A9/A10/A10X/A11); hardware run pending (see below) |
 | **A12 / A13 (S4/S5)** | iPhone XS/XR, iPhone 11 | usbliter8 | ❌ **out of scope** — requires sub-8-byte SETUP packets; needs RP2350 |
 
 ### A5 status (reopened 2026-12-17)
@@ -111,11 +111,42 @@ Follow-up experiments (2026-12-24):
   (K=25/24 clean rounds, still no PWND).
 - Next: wait for the replacement USB Host Shield as a hardware reference;
   A11 work has started in parallel (below).
-### A11 (T8015): planning the checkm8 flow
+### A8 / A9 / A10 / A10X / A11: gaster checkm8 flow
 
-Work on iPhone 8 Plus (T8015) started 2026-12-24. Next step: capture a
-reference checkm8 run on a Windows host with USBPcap (pwned DFU only), then
-port the sequence to a new `xtest a11` command.
+`xtest apwn <port>` (also `a8` / `a9` / `a10` / `a11`) ports the open-source
+0x7ff/gaster checkm8 flow (`checkm8_check_usb_device` +
+`stage_{reset,setup,spray,patch}`, Apache-2.0). The chip is chosen from the
+`CPID` in the serial string:
+
+| CPID | chip | payload | notes |
+|---|---|---|---|
+| 7000 / 7001 | A8 / A8X | `payload_notA9` | 216 B (120 code + 96 struct) |
+| 8000 / 8003 | A9 | `payload_A9` | 280 B (176 code + 104 struct) |
+| 8010 / 8011 | A10 / A10X | `payload_notA9` | ttbr0 ROP callback table |
+| 8015 | A11 (T8015) | `payload_notA9` | ttbr0 ROP callback table |
+| 8012 / 8001 | T2 / 8001 | `payload_notA9` | ttbr0 ROP callback table |
+
+- `RESET`: `DNLOAD 16` -> `ZLP` -> `GET_STATUS` must report state 6 -> 7 -> 8
+  -> `DNLOAD 64` (then wait for the bus reset).
+- `SETUP`: 0x800-byte truncated transfer, pad to `config_overwrite_pad`
+  (0x500 for A8/A9, 0x5C0 for A10/A11), then the 0x30-byte overwrite
+  (`endpoint/pad`, `io_buffer`, `status/io_len/ret_cnt/pad`, `callback`,
+  `next`). STALL is expected.
+- `SPRAY`: `SET_FEATURE(HALT)` must STALL, then `leak` (`GET_DESCRIPTOR(0x40)`)
+  and `no_leak` (`GET_DESCRIPTOR(0xC1)`) async requests cancelled after 1 ms
+  (0 bytes), three in a row, then `DFU_CLRSTATUS wLength=0xC1`. A10/A10X/A11/T2
+  head the data with a ttbr0 ROP callback table (vrom +0x400 / sram +0x600,
+  built like `usb_rop_callbacks`), set `callback=nop_gadget`,
+  `next=insecure_memory_base` and use `patch_addr + 0x2000000`.
+- `PATCH`: fire the overwritten callback (STALL+leak setup for A10/A11), send
+  the payload (code + gaster struct + handler code + struct), 16 bytes suffix,
+  ZLP, then poll `GET_STATUS` until the device re-enumerates with
+  `PWND:[checkm8]` in its serial string.
+
+The A9 payload and handler (`tool/payload_embed_a9.h`) are taken byte-for-byte
+from gaster (Apache-2.0); `tool/payload_embed_a7.h` already carries
+`payload_notA9` + handler and is reused for A8/A10/A10X/A11. The `notA9` struct
+is 96 bytes (an earlier A7 prototype used 104). Hardware runs are pending.
 
 ### A7: replaying a reference capture
 
@@ -152,7 +183,7 @@ as the USB host.
 
 ---
 
-## Recent driver work (2026-12-12 — 2026-12-24)
+## Recent driver work (2026-12-12 — 2026-12-25)
 
 EP0 recovery and control-transfer fixes (from the A5/A7 investigation):
 
@@ -180,6 +211,13 @@ EP0 recovery and control-transfer fixes (from the A5/A7 investigation):
   (callback=0 control), an observable async `hs` step (prints cc/sent/data),
   `A5X_RAW_NOLEAK=1` (single raw SETUP+IN `no_leak` in stage 1) and
   `A5X_BIG_WAIT_MS=3` (short reset delay after the partial big transfer).
+
+- gaster checkm8 flow for A8 / A9 / A10 / A10X / A11 (2026-12-25):
+  `xtest apwn` (also `a8`, `a9`, `a10`, `a11`) selects the chip from the
+  `CPID` in the serial string and runs `RESET -> SETUP -> SPRAY -> PATCH`;
+  A10/A10X/A11/T2 build the ttbr0 ROP callback table and use
+  `patch_addr + 0x2000000`. Adds `tool/payload_embed_a9.h` (gaster
+  `payload_A9` + handler) and fixes the `notA9` struct size to 96 bytes.
 
 
 - Synchronous control transfers now restart EP0 after every transfer and on
