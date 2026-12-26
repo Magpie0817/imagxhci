@@ -316,9 +316,25 @@ port_done:
         if (!NT_SUCCESS(WdfRequestRetrieveInputBuffer(req, 16, &in, &got))) {
             st = STATUS_BUFFER_TOO_SMALL; break;
         }
-        h = (ULONG *)in;                       /* [0]=ep [1]=len(-1=配置) [2]=cc */
-        if (h[1] == 0xFFFFFFFFu) {             /* 配置批量端点 */
+        h = (ULONG *)in;                       /* [0]=ep [1]=len(-1=配置, -2=IN) [2]=cc/len [3]=got(IN) */
+        if (h[1] == 0xFFFFFFFFu) {             /* 配置批量端点：h[0]=端点地址(0x04/0x81), h[2]=maxpkt */
             st = XhciConfigBulk(&ctx->X, (UCHAR)h[0], h[2] ? h[2] : 512, &h[2]);
+        } else if (h[1] == 0xFFFFFFFEu) {      /* 批量 IN：h[0]=端点地址, h[2]=请求长度, h[3]=超时ms(0=5000)；输出 [16B][数据] */
+            ULONG cc = 0, n = 0;
+            ULONG len = h[2];
+            ULONG tmo = h[3];
+            if (len > 0x10000) { st = STATUS_BUFFER_TOO_SMALL; break; }
+            st = XhciBulkIn(&ctx->X, (UCHAR)h[0], ctx->X.BulkInBuf, len, &cc, &n, tmo);
+            h[2] = cc;
+            h[3] = n;
+            if (NT_SUCCESS(st) && n) {
+                if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(req, 16 + n, &out, NULL)))
+                    RtlCopyMemory((PUCHAR)out + 16, ctx->X.BulkInBuf, n);
+            }
+            if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(req, 16, &out, NULL)))
+                RtlCopyMemory(out, h, 16);
+            WdfRequestCompleteWithInformation(req, STATUS_SUCCESS, 16 + (NT_SUCCESS(st) ? n : 0));
+            return;
         } else {
             if (h[1] > 0x10000 || got < 16 + h[1]) { st = STATUS_BUFFER_TOO_SMALL; break; }
             st = XhciBulkOut(&ctx->X, (UCHAR)h[0], (PUCHAR)in + 16, h[1], &h[2]);

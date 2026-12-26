@@ -172,6 +172,15 @@ typedef struct _XHCI_CTRL {
     PVOID       BulkBuf;          /* 物理连续的暂存缓冲 */
     ULONGLONG   BulkBufPhys;
     ULONG       BulkBufSize;
+    /* 批量 IN 端点（Recovery 模式 usbmux / Pongo shell 读数据） */
+    PTRB        BulkInRing;
+    ULONGLONG   BulkInRingPhys;
+    ULONG       BulkInIdx;
+    UCHAR       BulkInCycle;
+    UCHAR       BulkInDci;
+    PVOID       BulkInBuf;
+    ULONGLONG   BulkInBufPhys;
+    ULONG       BulkInBufSize;
 
     ULONG       SlotId;
     ULONG       Port;
@@ -212,3 +221,6 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
                        PVOID buf, USHORT len, USHORT dataLen, ULONG setupDelayUs, ULONG delayUs,
                        ULONG splitLen, ULONG splitDelayUs, ULONG noStatus,
                        PULONG pcc, PULONG psent, PULONG presid, PULONG prestart);
+NTSTATUS XhciConfigBulk(PXHCI_CTRL c, UCHAR epAddr, ULONG maxpkt, PULONG pcc);
+NTSTATUS XhciBulkOut(PXHCI_CTRL c, UCHAR epAddr, const void *data, ULONG len, PULONG pcc);
+NTSTATUS XhciBulkIn(PXHCI_CTRL c, UCHAR epAddr, PVOID buf, ULONG len, PULONG pcc, PULONG pgot, ULONG timeoutMs);

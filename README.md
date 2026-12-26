@@ -42,7 +42,7 @@ support needs a programmable USB host (RP2350 / Arduino / Facedancer), not a PC.
 | **A6 / A6X** | iPhone 5 / 5c, iPad 4 | checkm8 | ✅ **works** — `PWND:[checkm8]` confirmed on iPhone5,4 |
 | **A7** | iPhone 5s, iPad Air, iPad mini 2 | checkm8 | 🚧 flow runs end-to-end (heap grooming, overwrite, payload accepted); blocked at an `EP0` halt that macOS clears automatically and Windows does not. Replaying a reference capture next (see below) |
 | **A5 / A5X** | iPhone 4S, iPad 2, iPad 3, iPod touch 5 | checkm8 | 🚧 **reopened 2026-12-17** — the "xHCI truncates at `wLength`" conclusion was withdrawn; driver TD / accounting fixes are in, full flow still under test |
-| **A8 – A11** | iPhone 6 … iPhone X | checkm8 | 🟡 **partially verified (2026-12-26)** — `xtest apwn` reaches `PWND:[checkm8]` on A8X (7001, iPad Air 2), A9 (8000) and A10 (8010); A8 (7000), A10X, A11 and T2 have not been run on hardware yet (see below) |
+| **A8 – A11** | iPhone 6 … iPhone X | checkm8 | ✅ **verified (2026-12-26)** — `xtest apwn` reaches `PWND:[checkm8]` on A8X (7001, iPad Air 2), A9 (8000), A10 (8010) and A11 (8015, iPhone 8 Plus); A8 (7000), A10X (8011) and T2 have not been run on hardware yet (see below) |
 | **A12 / A13 (S4/S5)** | iPhone XS/XR, iPhone 11 | usbliter8 | ❌ **out of scope** — requires sub-8-byte SETUP packets; needs RP2350 |
 
 ### A5 status (reopened 2026-12-17)
@@ -155,6 +155,7 @@ Hardware results (2026-12-26, all via `xtest apwn` on a Windows xHCI port):
 | A8X (7001) | iPad Air 2 | 1991.0.0.2.16 | 100 µs (`sent=0xC0`) | ✅ `PWND:[checkm8]` |
 | A9 (8000) | — | 2234.0.0.3.3 | 200 µs (`sent=0x180`) | ✅ `PWND:[checkm8]` |
 | A10 (8010) | — | 2696.0.0.1.33 | 1000 µs (`sent=0x500`) | ✅ `PWND:[checkm8]` |
+| A11 (8015) | iPhone 8 Plus (iPhone10,2 / d21ap) | — | 1000 µs (`sent=0x500`, pad 0x540) | ✅ `PWND:[checkm8]` |
 
 **SETUP timing is the one thing that had to be adapted for xHCI.** gaster
 rotates the abort timeout over 0..5 ms and relies on the coarse cancel of libusb.
@@ -164,7 +165,7 @@ steps simply step over the window: measured `sent` for the 0x800-byte
 exploit needs `sent < config_overwrite_pad` (0x500 / 0x5C0). `a9_stage_setup`
 therefore keeps the 30 gaster rotation tries and then falls back to a
 microsecond sweep (100..1300 µs, step 50). `A9_SETUP_SWEEP=from:to:step[:loops]`
-overrides it. All three devices above succeeded on the first try with the
+overrides it. All four devices above succeeded on the first try with the
 fallback.
 
 `pwnchk` now re-reads descriptors longer than 64 bytes with `wLength=255`
@@ -234,9 +235,21 @@ as the USB host.
 
 ## Recent driver work (2026-12-12 — 2026-12-26)
 
+- Bulk IN endpoints (1.0.0.80): `IMAG_XHCI_BULK` with `h[1]=0xFFFFFFFE` performs
+  a bulk IN transfer (`h[2]`=length, `h[3]`=timeout; result returned as
+  `[16B header][data]`); a timed-out IN is recovered by Stop Endpoint → Reset
+  Endpoint → Set TR Dequeue so the endpoint stays usable. `XhciConfigBulk` now
+  takes the USB endpoint address (bit 7 = IN) and configures the matching IN/OUT
+  ring, `XhciBulkOut` accepts zero-length transfers (ZLP), and re-addressing a
+  port invalidates the bulk endpoint state. This makes recovery-mode and
+  normal-mode protocols possible from userspace on top of imagxhci — verified
+  with `irecovery -q` (libirecovery on the imagxhci backend, iPhone 8 Plus) and
+  a usbmuxd-lite prototype (`idevice_id -l`, lockdownd connection). `inf`:
+  DriverVer 1.0.0.80.
+
 - gaster checkm8 on hardware + A4 limera1n over xHCI (2026-12-26):
-  `xtest apwn` reached `PWND:[checkm8]` on A8X (7001), A9 (8000) and A10
-  (8010); `a9_stage_setup` falls back to a microsecond abort sweep because
+  `xtest apwn` reached `PWND:[checkm8]` on A8X (7001), A9 (8000), A10
+  (8010) and A11 (8015); `a9_stage_setup` falls back to a microsecond abort sweep because
   the 1 ms timeout rotation of gaster steps over the `sent < pad` window on xHCI
   (`A9_SETUP_SWEEP=from:to:step[:loops]`). Adds `a4pwn` / `a4win` (A4
   limera1n: payload + `Stop Endpoint` at a chosen microsecond; `sent=0x4C0`

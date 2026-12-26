@@ -679,6 +679,10 @@ NTSTATUS XhciAddressDeviceEx(PXHCI_CTRL c, ULONG useBsr)
         KeMemoryBarrier();
     }
 
+    /* 重新寻址后插槽上下文是全新的：批量端点必须重新配置 */
+    c->BulkDci = 0;
+    c->BulkInDci = 0;
+
     /* Address Device 之后显式把控制器的 EP0 出队指针拉回环首。
        端口复位后紧接着发大包会 cc=27(Length Invalid)，而复位前不会 ——
        症状与 XhciNoOp 里那个坑一致：软件索引归零了，控制器还停在旧位置，
@@ -1470,33 +1474,74 @@ static void BulkPush(PXHCI_CTRL c, TRB t, PULONGLONG pPhys)
     c->BulkIdx++;
 }
 
-NTSTATUS XhciConfigBulk(PXHCI_CTRL c, UCHAR epNum, ULONG maxpkt, PULONG pcc)
+static void BulkInPush(PXHCI_CTRL c, TRB t, PULONGLONG pPhys)
+{
+    if (c->BulkInIdx >= RING_TRBS - 1) {
+        PTRB link = &c->BulkInRing[RING_TRBS - 1];
+        link->Param = c->BulkInRingPhys;
+        link->Status = 0;
+        link->Control = TRB_TYPE(TRB_TYPE_LINK) | TRB_LINK_TC | c->BulkInCycle;
+        KeMemoryBarrier();
+        c->BulkInIdx = 0;
+        c->BulkInCycle ^= 1;
+    }
+    t.Control = (t.Control & ~0x1u) | c->BulkInCycle;
+    c->BulkInRing[c->BulkInIdx] = t;
+    if (pPhys) *pPhys = c->BulkInRingPhys + (ULONGLONG)c->BulkInIdx * sizeof(TRB);
+    c->BulkInIdx++;
+}
+
+/* epAddr: USB 端点地址（bit7=IN）。0x04 -> OUT EP4（DCI 8），0x81 -> IN EP1（DCI 3）。
+   旧调用方传的是纯端点号（如 4），等价于 OUT 端点。 */
+NTSTATUS XhciConfigBulk(PXHCI_CTRL c, UCHAR epAddr, ULONG maxpkt, PULONG pcc)
 {
     PHYSICAL_ADDRESS pa;
     TRB cmd = {0}, evt;
     NTSTATUS st;
-    ULONG dci = (ULONG)epNum * 2;               /* OUT */
+    BOOLEAN isIn = (epAddr & 0x80) ? TRUE : FALSE;
+    UCHAR epNum = (UCHAR)(epAddr & 0x0F);
+    ULONG dci = (ULONG)epNum * 2 + (isIn ? 1 : 0);
     XINPUT_CTX *in;
     ULONG i, speed;
+    ULONGLONG ringPhys;
 
     if (!c || !c->Ep0Ring || !c->SlotId) return STATUS_DEVICE_NOT_READY;
-    if (dci < 2 || dci > 31) return STATUS_INVALID_PARAMETER;
+    if (epNum < 1 || dci < 2 || dci > 31) return STATUS_INVALID_PARAMETER;
 
-    if (!c->BulkRing) {
-        c->BulkRing = (PTRB)AllocPhys(sizeof(TRB) * RING_TRBS, &pa);
-        if (!c->BulkRing) return STATUS_INSUFFICIENT_RESOURCES;
-        c->BulkRingPhys = pa.QuadPart;
-    }
-    RtlZeroMemory(c->BulkRing, sizeof(TRB) * RING_TRBS);
-    c->BulkIdx = 0;
-    c->BulkCycle = 1;
-    c->BulkDci = (UCHAR)dci;
-
-    if (!c->BulkBuf) {
-        c->BulkBuf = AllocPhys(0x10000, &pa);
-        if (!c->BulkBuf) return STATUS_INSUFFICIENT_RESOURCES;
-        c->BulkBufPhys = pa.QuadPart;
-        c->BulkBufSize = 0x10000;
+    if (isIn) {
+        if (!c->BulkInRing) {
+            c->BulkInRing = (PTRB)AllocPhys(sizeof(TRB) * RING_TRBS, &pa);
+            if (!c->BulkInRing) return STATUS_INSUFFICIENT_RESOURCES;
+            c->BulkInRingPhys = pa.QuadPart;
+        }
+        RtlZeroMemory(c->BulkInRing, sizeof(TRB) * RING_TRBS);
+        c->BulkInIdx = 0;
+        c->BulkInCycle = 1;
+        c->BulkInDci = (UCHAR)dci;
+        if (!c->BulkInBuf) {
+            c->BulkInBuf = AllocPhys(0x10000, &pa);
+            if (!c->BulkInBuf) return STATUS_INSUFFICIENT_RESOURCES;
+            c->BulkInBufPhys = pa.QuadPart;
+            c->BulkInBufSize = 0x10000;
+        }
+        ringPhys = c->BulkInRingPhys;
+    } else {
+        if (!c->BulkRing) {
+            c->BulkRing = (PTRB)AllocPhys(sizeof(TRB) * RING_TRBS, &pa);
+            if (!c->BulkRing) return STATUS_INSUFFICIENT_RESOURCES;
+            c->BulkRingPhys = pa.QuadPart;
+        }
+        RtlZeroMemory(c->BulkRing, sizeof(TRB) * RING_TRBS);
+        c->BulkIdx = 0;
+        c->BulkCycle = 1;
+        c->BulkDci = (UCHAR)dci;
+        if (!c->BulkBuf) {
+            c->BulkBuf = AllocPhys(0x10000, &pa);
+            if (!c->BulkBuf) return STATUS_INSUFFICIENT_RESOURCES;
+            c->BulkBufPhys = pa.QuadPart;
+            c->BulkBufSize = 0x10000;
+        }
+        ringPhys = c->BulkRingPhys;
     }
 
     in = (XINPUT_CTX *)AllocPhys(sizeof(XINPUT_CTX), &pa);
@@ -1519,8 +1564,8 @@ NTSTATUS XhciConfigBulk(PXHCI_CTRL c, UCHAR epNum, ULONG maxpkt, PULONG pcc)
     i = dci - 1;
     in->ep[i].dword[0] = 0;
     in->ep[i].dword[1] = (3u << 1) | (CTX_EP_TYPE_BULK << 3) | ((maxpkt & 0xFFFF) << 16);
-    in->ep[i].dword[2] = (ULONG)(c->BulkRingPhys & 0xFFFFFFFF) | 1;
-    in->ep[i].dword[3] = (ULONG)(c->BulkRingPhys >> 32);
+    in->ep[i].dword[2] = (ULONG)(ringPhys & 0xFFFFFFFF) | 1;
+    in->ep[i].dword[3] = (ULONG)(ringPhys >> 32);
     in->ep[i].dword[4] = maxpkt;
 
     cmd.Param = pa.QuadPart;
@@ -1530,6 +1575,59 @@ NTSTATUS XhciConfigBulk(PXHCI_CTRL c, UCHAR epNum, ULONG maxpkt, PULONG pcc)
 
     if (pcc) *pcc = NT_SUCCESS(st) ? ((evt.Status >> 24) & 0xFF) : (0xFFFF0000u | c->LastEvtType);
     return st;
+}
+
+/* 批量 IN 超时后的收拾：Stop Endpoint → 排掉残留传输事件 → Reset EP →
+   Set TR Dequeue 回到环首（EP0 的 XhciRestartEp0 思路，DCI 换成 BulkInDci）。 */
+static NTSTATUS XhciRestartBulkIn(PXHCI_CTRL c)
+{
+    TRB cmd = {0}, evt;
+    ULONG dci;
+
+    if (!c || !c->BulkInRing || !c->SlotId || !c->BulkInDci) return STATUS_DEVICE_NOT_READY;
+    dci = (ULONG)c->BulkInDci;
+
+    cmd.Param = 0;
+    cmd.Control = TRB_TYPE(TRB_TYPE_STOP_EP) | (dci << 16) | ((ULONG)c->SlotId << 24);
+    CmdSend(c, &cmd);
+    EvtWaitCmd(c, &evt, 100);
+
+    /* 把停止事件等残留从事件环搬到 FIFO，再统一丢掉传输事件 */
+    for (ULONG i = 0; i < 40; i++) {
+        TRB e;
+        while (EvtPoll(c, &e)) EvtFifoPush(c, &e);
+        KeStallExecutionProcessor(50);
+    }
+    EvtFifoFlushType(c, TRB_TYPE_TRANSFER_EVENT);
+
+    for (ULONG attempt = 0; attempt < 3; attempt++) {
+        ULONG cc2 = 0xFFFF;
+
+        cmd.Param = 0;
+        cmd.Control = TRB_TYPE(TRB_TYPE_RESET_EP) | (dci << 16) | ((ULONG)c->SlotId << 24);
+        CmdSend(c, &cmd);
+        EvtWaitCmd(c, &evt, 100);
+
+        cmd.Param = c->BulkInRingPhys | 1;
+        cmd.Control = TRB_TYPE(TRB_TYPE_SET_TR_DEQ) | (dci << 16) | ((ULONG)c->SlotId << 24);
+        CmdSend(c, &cmd);
+        if (NT_SUCCESS(EvtWaitCmd(c, &evt, 100))) cc2 = (evt.Status >> 24) & 0xFF;
+
+        if (cc2 == CC_SUCCESS) {
+            RtlZeroMemory(c->BulkInRing, sizeof(TRB) * RING_TRBS);
+            c->BulkInIdx = 0;
+            c->BulkInCycle = 1;
+            KeMemoryBarrier();
+            return STATUS_SUCCESS;
+        }
+        KeStallExecutionProcessor(200);
+    }
+
+    RtlZeroMemory(c->BulkInRing, sizeof(TRB) * RING_TRBS);
+    c->BulkInIdx = 0;
+    c->BulkInCycle = 1;
+    KeMemoryBarrier();
+    return STATUS_UNSUCCESSFUL;
 }
 
 NTSTATUS XhciBulkOut(PXHCI_CTRL c, UCHAR epNum, const void *data, ULONG len, PULONG pcc)
@@ -1548,6 +1646,15 @@ NTSTATUS XhciBulkOut(PXHCI_CTRL c, UCHAR epNum, const void *data, ULONG len, PUL
     }
 
     EvtFifoFlushType(c, TRB_TYPE_TRANSFER_EVENT);
+
+    if (len == 0) {
+        /* 零长度包（ZLP）：mux 协议在包长整除 MPS 时要补一个 */
+        TRB z = {0};
+        z.Param = c->BulkBufPhys;
+        z.Status = 0;
+        z.Control = TRB_TYPE(TRB_TYPE_NORMAL) | TRB_IOC;
+        BulkPush(c, z, NULL);
+    }
 
     while (off < len) {
         ULONG n = len - off;
@@ -1570,6 +1677,49 @@ NTSTATUS XhciBulkOut(PXHCI_CTRL c, UCHAR epNum, const void *data, ULONG len, PUL
     }
     if (pcc) *pcc = (evt.Status >> 24) & 0xFF;
     return STATUS_SUCCESS;
+}
+
+/* 批量 IN：epAddr 为 USB 端点地址（bit7=1），例如 0x81。
+   数据先进 c->BulkInBuf（DMA），再拷进调用者 buf（可传 NULL 只取长度）。 */
+NTSTATUS XhciBulkIn(PXHCI_CTRL c, UCHAR epAddr, PVOID buf, ULONG len, PULONG pcc, PULONG pgot, ULONG timeoutMs)
+{
+    ULONG dci = (ULONG)(epAddr & 0x0F) * 2 + 1;
+    TRB t = {0}, evt;
+    ULONG cc, resid, got;
+
+    if (pgot) *pgot = 0;
+    if (!c || !c->BulkInRing || !c->SlotId) return STATUS_DEVICE_NOT_READY;
+    if (len > c->BulkInBufSize) return STATUS_BUFFER_TOO_SMALL;
+    if (c->BulkInDci != (UCHAR)dci) {
+        if (pcc) *pcc = 0xFFFE0000u;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    EvtFifoFlushType(c, TRB_TYPE_TRANSFER_EVENT);
+    RtlZeroMemory(c->BulkInBuf, len > 0 ? len : 1);
+
+    t.Param = c->BulkInBufPhys;
+    t.Status = len;
+    t.Control = TRB_TYPE(TRB_TYPE_NORMAL) | TRB_IOC | TRB_DIR_IN;
+    BulkInPush(c, t, NULL);
+
+    KeMemoryBarrier();
+    *(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4) = dci;
+    (void)*(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4);
+
+    if (EvtWaitTransfer(c, &evt, timeoutMs ? timeoutMs : 5000) != STATUS_SUCCESS) {
+        /* 超时：把挂着的 TD 收掉并把端点重置到环首，下次调用干净重来 */
+        XhciRestartBulkIn(c);
+        if (pcc) *pcc = 0xFFFF0000u | c->LastEvtType;
+        return STATUS_IO_TIMEOUT;
+    }
+    cc = (evt.Status >> 24) & 0xFF;
+    resid = evt.Status & 0xFFFFFF;
+    if (pcc) *pcc = cc;
+    got = ((cc == CC_SUCCESS || cc == CC_SHORT_PACKET) && resid <= len) ? (len - resid) : 0;
+    if (got && buf) RtlCopyMemory(buf, c->BulkInBuf, got);
+    if (pgot) *pgot = got;
+    return (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
 /* 裸模式专用：STALL 之后 EP0 会停在 Halted，而 Default 状态的插槽不接受
