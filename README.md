@@ -38,11 +38,11 @@ support needs a programmable USB host (RP2350 / Arduino / Facedancer), not a PC.
 
 | SoC | Devices | Exploit | Status |
 |---|---|---|---|
-| **A4** | iPhone 4, iPod touch 4 | limera1n | ✅ works — driven through `irecovery`, not this driver |
+| **A4** | iPhone 4, iPod touch 4 | limera1n | ✅ works — `xtest a4pwn` drives limera1n through this driver (deterministic Stop Endpoint abort, 2/2 on iPod touch 4); the app still has its `irecovery`-era path |
 | **A6 / A6X** | iPhone 5 / 5c, iPad 4 | checkm8 | ✅ **works** — `PWND:[checkm8]` confirmed on iPhone5,4 |
 | **A7** | iPhone 5s, iPad Air, iPad mini 2 | checkm8 | 🚧 flow runs end-to-end (heap grooming, overwrite, payload accepted); blocked at an `EP0` halt that macOS clears automatically and Windows does not. Replaying a reference capture next (see below) |
 | **A5 / A5X** | iPhone 4S, iPad 2, iPad 3, iPod touch 5 | checkm8 | 🚧 **reopened 2026-12-17** — the "xHCI truncates at `wLength`" conclusion was withdrawn; driver TD / accounting fixes are in, full flow still under test |
-| **A8 – A11** | iPhone 6 … iPhone X | checkm8 | 🚧 gaster checkm8 flow ported to `xtest apwn` (A8/A9/A10/A10X/A11); hardware run pending (see below) |
+| **A8 – A11** | iPhone 6 … iPhone X | checkm8 | 🟡 **partially verified (2026-12-26)** — `xtest apwn` reaches `PWND:[checkm8]` on A8X (7001, iPad Air 2), A9 (8000) and A10 (8010); A8 (7000), A10X, A11 and T2 have not been run on hardware yet (see below) |
 | **A12 / A13 (S4/S5)** | iPhone XS/XR, iPhone 11 | usbliter8 | ❌ **out of scope** — requires sub-8-byte SETUP packets; needs RP2350 |
 
 ### A5 status (reopened 2026-12-17)
@@ -146,7 +146,56 @@ Follow-up experiments (2026-12-24):
 The A9 payload and handler (`tool/payload_embed_a9.h`) are taken byte-for-byte
 from gaster (Apache-2.0); `tool/payload_embed_a7.h` already carries
 `payload_notA9` + handler and is reused for A8/A10/A10X/A11. The `notA9` struct
-is 96 bytes (an earlier A7 prototype used 104). Hardware runs are pending.
+is 96 bytes (an earlier A7 prototype used 104).
+
+Hardware results (2026-12-26, all via `xtest apwn` on a Windows xHCI port):
+
+| chip | device | iBoot | SETUP delay that hit | result |
+|---|---|---|---|---|
+| A8X (7001) | iPad Air 2 | 1991.0.0.2.16 | 100 µs (`sent=0xC0`) | ✅ `PWND:[checkm8]` |
+| A9 (8000) | — | 2234.0.0.3.3 | 200 µs (`sent=0x180`) | ✅ `PWND:[checkm8]` |
+| A10 (8010) | — | 2696.0.0.1.33 | 1000 µs (`sent=0x500`) | ✅ `PWND:[checkm8]` |
+
+**SETUP timing is the one thing that had to be adapted for xHCI.** gaster
+rotates the abort timeout over 0..5 ms and relies on the coarse cancel of libusb.
+On xHCI the Stop Endpoint happens at a precisely known moment, so the 1 ms
+steps simply step over the window: measured `sent` for the 0x800-byte
+`DFU_DNLOAD` is 0 at 0 ms, 0x700–0x7C0 at 1 ms and 0x800 at ≥2 ms, while the
+exploit needs `sent < config_overwrite_pad` (0x500 / 0x5C0). `a9_stage_setup`
+therefore keeps the 30 gaster rotation tries and then falls back to a
+microsecond sweep (100..1300 µs, step 50). `A9_SETUP_SWEEP=from:to:step[:loops]`
+overrides it. All three devices above succeeded on the first try with the
+fallback.
+
+`pwnchk` now re-reads descriptors longer than 64 bytes with `wLength=255`
+(the patched serial descriptor is 226–228 bytes and `PWND:[checkm8]` sits at
+the end).
+
+### A4: limera1n through xHCI
+
+`xtest a4pwn <port> [abortUs]` runs limera1n on S5L8930 / iBoot-574.4. The
+payload (1392 bytes) is 16 fake heap blocks + the shellcode + the 574.4
+constant table, and the sequence is the same as in the app Limera1n.cs:
+
+```
+CLRSTATUS -> DNLOAD 1392 B payload -> 0xA1/1 (1 byte)
+-> 0x800 'A' DNLOAD, Stop Endpoint after abortUs
+-> 0x21/2 zero length (expected to fail) -> port reset
+-> zero-length DNLOAD + 3x GET_STATUS -> port reset
+-> wait for re-enumeration with PWND:[limera1n]
+```
+
+`xtest a4win <port>` sweeps `abortUs` and prints `sent` so the window can be
+measured; it does not advance the DFU state, so the device stays in DFU.
+
+The 0x800 transfer on this full-speed device takes ~16 ms (`sent` ≈ 64 bytes
+per 400 µs). Aborting with `Stop Endpoint` is repeatable: at `abortUs=8000`
+`sent` was exactly `0x4C0` on every run and the device came back with
+`PWND:[limera1n]` 2/2; the WinUSB `CancelIoEx` path is the one that only
+landed ~50% of the time. `abortUs=600` (`sent=0x40`) is too early and fails
+(the device reboots). After a successful pwn the device needs 20–40 s to
+re-enumerate, so the wait loop re-issues the port enumeration every few
+seconds for up to 60 s.
 
 ### A7: replaying a reference capture
 
@@ -183,7 +232,16 @@ as the USB host.
 
 ---
 
-## Recent driver work (2026-12-12 — 2026-12-25)
+## Recent driver work (2026-12-12 — 2026-12-26)
+
+- gaster checkm8 on hardware + A4 limera1n over xHCI (2026-12-26):
+  `xtest apwn` reached `PWND:[checkm8]` on A8X (7001), A9 (8000) and A10
+  (8010); `a9_stage_setup` falls back to a microsecond abort sweep because
+  the 1 ms timeout rotation of gaster steps over the `sent < pad` window on xHCI
+  (`A9_SETUP_SWEEP=from:to:step[:loops]`). Adds `a4pwn` / `a4win` (A4
+  limera1n: payload + `Stop Endpoint` at a chosen microsecond; `sent=0x4C0`
+  every run at 8000 µs, 2/2 on iPod touch 4) and makes `pwnchk` read the full
+  serial descriptor when it is longer than 64 bytes.
 
 EP0 recovery and control-transfer fixes (from the A5/A7 investigation):
 
