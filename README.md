@@ -229,6 +229,27 @@ actually works on hardware:
 - Verified on hardware: 5/5 first-try successes on iPhone 7 (8010), each
   landing on `PWND:[yolo]`. Device then accepts the yolo DFU Pongo container
   and turdus_merula runs through PongoOS.
+- Every `apwn13L` run appends a TSV line to `apwn13l_stats.txt` and prints
+  `[apwn13L-STATS] ok/total` (`ok:yolo` / `fail:*`; `nodfu`/`skip` excluded).
+- Tethered-boot stage1 variants (same capture, patched before upload):
+  - `A10_TETHER=1` patches stage1 at 0xe2c/0xe30 (`mov w0,#0; mov w19,#0;
+    br x8` -> `mov w0,#4; mov w19,#4; br x8`) - this is turdusra1n `-t`
+    mode's extra "Applied FORCE_DFU patch" (mode 4 only; `-D` keeps 0/0).
+  - `A10_PFFLAG_D=1` additionally sets the patchfinder-flags qword at 0x1ea0
+    from 0x5 (`-D`) to 0xD (`-t` enables sigcheck and ORs bit 8).
+  With both set, a pwned `PWND:[yolo]` DFU accepts the personalized 12.0
+  `iBoot.img4` via DFU upload and comes back as `YOLO:checkra1n` (PID 1227,
+  iBoot "download mode"), which is what the Pongo/SEP tethered boot needs.
+
+### Driver 1.0.0.84: per-TRB transfer event matching
+
+`XhciBulkOut` splits buffers >32 KB into several Normal TRBs but used to wait
+for only **one** transfer event, leaving the completion events of later TRBs
+in the event FIFO. The next `XhciBulkIn` popped one of those stale events and
+returned a freshly zeroed 16 KB buffer (seen as spurious all-zero packets
+after multi-MB usbmux writes). `EvtWaitTransferMatch(trbPhys)` now matches the
+completion event to the specific TRB (and its completion code) for both
+Bulk In and Bulk Out.
 
 ### A4: limera1n through xHCI
 
