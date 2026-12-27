@@ -202,8 +202,33 @@ state `turdusra1n -D` leaves the device in and the prerequisite for
   starts at 0), `A13_PUSH` overrides the push threshold and `A13_LEAK_US` the
   leak cancel delay.
 
-Status: implemented and offline-verified (stage1 == openra1n yolo_t8010.bin);
-not run on hardware yet.
+Status: the `apwn13` route (ra1npoc/openra1n 4860-byte stage1) was tried on
+A10 and did not reach YOLO; the route that works on hardware is `apwn13L`
+below.
+
+### A10: Linux-capture replication (`apwn13L`) - `PWND:[yolo]` ✅
+
+`xtest apwn13L <port>` replicates the successful `turdusra1n -D` run captured
+on Linux (usbmon) for the same iPhone 7 (CPID 0x8010) - this is the flow that
+actually works on hardware:
+
+- RESET: `0x21/1(w=16)` -> `0x21/1(w=0)` -> `0xa1/3` x3 -> `0x21/1(w=64)`.
+- SETUP: port reset, the standard enumeration requests first (descriptor /
+  string reads), then `async(0x21,1,w=0x800)` cancelled at 40 us (`sent=0x40`)
+  + `(0x00,0,w=0x7C0-sent)` repair -> STALL (hit), leak loop
+  (`async GET_DESCRIPTOR 0x0304/0x040a 0xC0` 1 us + sync 0x40 1 ms),
+  `SET_FEATURE(HALT)` x1, `DFU_CLRSTATUS wLen=193`.
+- TRIGGER: port reset + enum requests, 2x `SET_FEATURE(HALT)`, `(0x00,0)`
+  0x30-byte overwrite (`dfu_callback.next = 0x1800b0000`, expected STALL),
+  4 DNLOAD packets (2048/2048/2048/1856 = 8000 bytes stage1), `0x21/4 w=0`
+  abort -> device disconnects and re-enumerates in ~20 ms with
+  `PWND:[yolo]`.
+- `tool/payload_yolo_a10_L.h` is the exact 8000-byte stage1 from the capture
+  (JOP chain + shellcode with ` PWND:[yolo]` + YOLO:checkra1n/GANG block +
+  tail). `A13L_ABORT=<us>` overrides the SETUP cancel delay.
+- Verified on hardware: 5/5 first-try successes on iPhone 7 (8010), each
+  landing on `PWND:[yolo]`. Device then accepts the yolo DFU Pongo container
+  and turdus_merula runs through PongoOS.
 
 ### A4: limera1n through xHCI
 
@@ -266,7 +291,22 @@ as the USB host.
 
 ---
 
-## Recent driver work (2026-12-12 — 2026-12-26)
+## Recent driver work (2026-12-12 — 2026-12-27)
+
+- EP0 timing work for the A10 checkra1n / turdus flow (1.0.0.81 - 1.0.0.83):
+  the reference stack talks to the bootrom with ~0.2 ms gaps between control
+  transfers, while this driver took ~0.8 ms per request because it rebuilt
+  EP0 after every transfer. Changes:
+  * 1.0.0.81: `XHCI_CTRL_REQ.TimeoutMs` bit 31 = "no retry": one attempt
+    only (used by xtest for CLR_STATUS(193), the leak sync timeout and the
+    trigger abort, which must be issued exactly once).
+  * 1.0.0.82: successful synchronous transfers no longer run
+    Stop/Reset/SetTRDeq on EP0; only failures rebuild the endpoint.
+  * 1.0.0.83: `XhciRestartEp0Ex(doStop, doReset)` issues only the commands
+    the EP0 state needs (SetTRDeq alone after async cancel, Stop+SetTRDeq
+    after timeout, Reset+SetTRDeq after STALL) and retries with the full
+    sequence only if SetTRDeq fails.
+  * `xtest bench` measures per-request latency and the restart counters.
 
 - Bulk IN endpoints (1.0.0.80): `IMAG_XHCI_BULK` with `h[1]=0xFFFFFFFE` performs
   a bulk IN transfer (`h[2]`=length, `h[3]`=timeout; result returned as
@@ -278,7 +318,7 @@ as the USB host.
   normal-mode protocols possible from userspace on top of imagxhci — verified
   with `irecovery -q` (libirecovery on the imagxhci backend, iPhone 8 Plus) and
   a usbmuxd-lite prototype (`idevice_id -l`, lockdownd connection). `inf`:
-  DriverVer 1.0.0.80.
+  DriverVer 1.0.0.83.
 
 - gaster checkm8 on hardware + A4 limera1n over xHCI (2026-12-26):
   `xtest apwn` reached `PWND:[checkm8]` on A8X (7001), A9 (8000), A10
