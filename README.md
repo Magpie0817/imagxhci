@@ -172,6 +172,39 @@ fallback.
 (the patched serial descriptor is 226–228 bytes and `PWND:[checkm8]` sits at
 the end).
 
+### A10: checkra1n / ra1npoc flow (`apwn13`) - `YOLO:checkra1n`
+
+`xtest apwn13 <port>` ports the checkra1n-0.1337-style checkm8 sequence from
+kok3shidoll/ra1npoc (MIT, `exploit/new.c`: `setupStage` + `triggerStage` +
+`generateStage1(0x8010)`). The end payload is the checkra1n yolo shellcode
+(`tool/payload_yolo_a10.h`, `exploit/shellcode/t8010.bin`, 3300 B) instead of
+gaster's `PWND:[checkm8]` payload: it hooks the bootrom in memory and patches
+the signature checks of the iBSS/iBoot loaded afterwards, so the device comes
+back in DFU mode with `YOLO:checkra1n` in its serial string. That is the
+state `turdusra1n -D` leaves the device in and the prerequisite for
+`turdus_merula -o` (without the iBoot patch, recovery commands such as
+`ramdisk` / `devicetree` / `rsepfirmware` are STALLed by the 11.0 iBoot).
+
+- `SETUP`: 0x800-byte DNLOAD test transfer, then loop
+  `async(0x21,1,wLength=0x800)` cancelled after a (µs) delay +
+  `(0x00,0,wLength=push-sent)`; device STALL = hit (`push=0x7C0` for A10).
+  Then the leak loop (`async GET_DESCRIPTOR 0x0304/0x040a 0xC0` + sync `0x40`
+  expected to time out), `SET_FEATURE(HALT)` x `loop` (1) and
+  `DFU_CLRSTATUS wLength=0xC1`.
+- `TRIGGER`: 2x `SET_FEATURE(HALT)` -> `(0x00,0)` 0x30-byte overwrite with
+  `dfu_callback.next = 0x1800b0000` -> the 4836-byte stage1 (0x600-byte JOP
+  callback chain + shellcode) in 0x800 DNLOAD chunks -> `0x21/4` abort.
+- The chain builder reproduces ra1npoc's `PUSH` layout (callback at +0x20,
+  next at +0x28, target function at +0x78, arg at +0x70 / +0x14, stride 0x20
+  with 0x80 every 3rd record). `xtest a13dump <file>` writes the generated
+  stage1: it is byte-identical to openra1n's `payloads/yolo_t8010.bin`.
+- The setup cancel delay is swept in µs (`A13_SETUP_US=from:to:step`, default
+  starts at 0), `A13_PUSH` overrides the push threshold and `A13_LEAK_US` the
+  leak cancel delay.
+
+Status: implemented and offline-verified (stage1 == openra1n yolo_t8010.bin);
+not run on hardware yet.
+
 ### A4: limera1n through xHCI
 
 `xtest a4pwn <port> [abortUs]` runs limera1n on S5L8930 / iBoot-574.4. The
