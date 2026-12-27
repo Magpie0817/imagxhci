@@ -384,9 +384,11 @@ port_done:
                重试只会把真码覆盖掉，所以只重试 cc=4 和"完全没事件"。 */
             {
                 int tries = 0;
+                BOOLEAN noRetry = (r->TimeoutMs & 0x80000000u) ? TRUE : FALSE;
+                ULONG toMs = r->TimeoutMs & 0x7FFFFFFFu;
                 for (;;) {
                     st = XhciControl(&ctx->X, r->RequestType, r->Request, r->Value, r->Index,
-                                     data, r->Length, dlen, r->TimeoutMs ? r->TimeoutMs : 100, &cc, &resid);
+                                     data, r->Length, dlen, toMs ? toMs : 100, &cc, &resid);
                     if (NT_SUCCESS(st) && (cc == 1 || cc == 13)) break;   /* Success / Short Packet */
                     /* STALL 是设备明确的答复，但 EP0 会停在 Halted，
                        必须立刻清 halt，否则下一条请求根本不会执行
@@ -411,6 +413,13 @@ port_done:
                     }
                     BOOLEAN noEvent = ((cc & 0xFFFF0000u) == 0xFFFF0000u);
                     if (cc != 4 && !noEvent && cc != 0) break;            /* 设备给了明确答复 */
+                    if (noRetry) {
+                        /* TimeoutMs bit31：绝不重发（对齐 Linux usbfs 一次就是一发）。
+                           checkm8 里 CLR_STATUS(193)/abort 的 EPROTO(cc=4) 与 leak 的
+                           1ms 超时都必须只发生一次，重发会改变 bootrom 堆状态。 */
+                        XhciRecoverEp0(&ctx->X);
+                        break;
+                    }
                     if (++tries > 3) break;
                     XhciRecoverEp0(&ctx->X);
                     KeStallExecutionProcessor(tries * 5 * 1000);         /* 5/10/15ms 退避 */

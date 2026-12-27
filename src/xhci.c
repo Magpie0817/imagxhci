@@ -5,7 +5,7 @@
 
 NTSTATUS XhciResetEp0(PXHCI_CTRL c);
 NTSTATUS XhciRecoverEp0(PXHCI_CTRL c);
-static ULONG XhciRestartEp0(PXHCI_CTRL c);
+static ULONG XhciRestartEp0Ex(PXHCI_CTRL c, BOOLEAN doStop, BOOLEAN doReset);
 
 /* 1 = 传输结束后不 Reset EP（保留主机侧数据 toggle）。
    Arduino 的 send_out 从不重置端点，A5 的参考实现也从不重置；
@@ -895,8 +895,8 @@ NTSTATUS XhciControl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
         }
         if (!got) {
             /* 超时也必须把 EP0 收尾：否则它永远挂着一个未完成的 TD，
-               之后每条传输都超时。 */
-            XhciRestartEp0(c);
+               之后每条传输都超时。端点还在 Running：Stop 之后 SetTRDeq 即可。 */
+            XhciRestartEp0Ex(c, TRUE, FALSE);
             c->LastEvtType = TRB_TYPE_TRANSFER_EVENT;
             if (pcc) *pcc = 0xFFFF0000u | c->LastEvtType;
             if (presid) *presid = 0;
@@ -920,7 +920,9 @@ NTSTATUS XhciControl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx,
     /* 同步路径以前从来不复位 EP0 —— 只要遇到一次 STALL（设备把端点挂了），
        后续所有传输都"无事件超时"，而且永远恢复不了。
        这就是 checkm8-a5 在 stall 之后彻底卡死的真正原因。 */
-    XhciRestartEp0(c);
+    /* only rebuild EP0 on failure; skip Stop+Reset+SetTRDeq on success (~400us/call).
+       STALL/错误后端点处于 Halted：Reset EP 再 SetTRDeq（省掉一次 Stop）。 */
+    if (cc != CC_SUCCESS && cc != CC_SHORT_PACKET) XhciRestartEp0Ex(c, FALSE, TRUE);
 
     return (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
@@ -1136,9 +1138,9 @@ NTSTATUS XhciAsyncCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT idx
         RtlCopyMemory(buf, c->CtrlBuf, dlen);
     }
 
-    /* 端点已被 Stop，必须让它回到环首再继续 */
+    /* 端点已被 Stop 且完成事件已取到：直接 SetTRDeq 回环首（省 2 条命令） */
     {
-        ULONG rst = XhciRestartEp0(c);
+        ULONG rst = XhciRestartEp0Ex(c, FALSE, FALSE);
         if (prestart) *prestart = rst;
     }
 
@@ -1203,53 +1205,57 @@ NTSTATUS XhciSubmitCtrl(PXHCI_CTRL c, UCHAR rt, UCHAR req, USHORT val, USHORT id
    端点可能停在 Stopped，也可能因为 OUT 传输出错停在 Halted（这时
    Set TR Dequeue 会被拒，cc=19）。和 Linux 的 xhci_endpoint_reset 一样：
    先 Reset Endpoint 再 Set TR Dequeue，最多重试 3 次。 */
-static ULONG XhciRestartEp0(PXHCI_CTRL c)
+static ULONG XhciRestartEp0Ex(PXHCI_CTRL c, BOOLEAN doStop, BOOLEAN doReset)
 {
     TRB cmd = {0}, evt;
     NTSTATUS st;
 
-    /* 先 Stop Endpoint。上一笔 TD 可能是被中途掐断的（async 的 Stop 之后
-       控制器未必已经把它彻底收尾），此时端点仍在 Running，直接 Reset/SetTRDeq
-       会回 Context State Error，EP0 就永远卡在那条没完成的 TD 上 ——
-       表现是此后所有传输 0xFFFF0020 超时。 */
-    cmd.Param = 0;
-    cmd.Control = TRB_TYPE(TRB_TYPE_STOP_EP) | (1u << 16) | ((ULONG)c->SlotId << 24);
-    CmdSend(c, &cmd);
-    EvtWaitCmd(c, &evt, 100);
-
+    /* 按调用方已知的端点状态只做必要命令：
+       async 取消后（Stop 已完成）只需 SetTRDeq；
+       超时后（Running，有挂起 TD）Stop + SetTRDeq；
+       STALL/错误后（Halted）Reset + SetTRDeq。失败再升级为全套并重试。 */
     for (ULONG attempt = 0; attempt < 3; attempt++) {
         ULONG cc2 = 0xFFFF;
-
-        if (!g_SkipResetEp) {
+        if (doStop) {
+            cmd.Param = 0;
+            cmd.Control = TRB_TYPE(TRB_TYPE_STOP_EP) | (1u << 16) | ((ULONG)c->SlotId << 24);
+            CmdSend(c, &cmd);
+            EvtWaitCmd(c, &evt, 100);
+        }
+        if (doReset && !g_SkipResetEp) {
             cmd.Param = 0;
             cmd.Control = TRB_TYPE(TRB_TYPE_RESET_EP) | (1u << 16) | ((ULONG)c->SlotId << 24);
             CmdSend(c, &cmd);
             EvtWaitCmd(c, &evt, 100);
         }
-
         cmd.Param = c->Ep0RingPhys | 1;
         cmd.Control = TRB_TYPE(TRB_TYPE_SET_TR_DEQ) | (1u << 16) | ((ULONG)c->SlotId << 24);
         CmdSend(c, &cmd);
         st = EvtWaitCmd(c, &evt, 100);
         if (NT_SUCCESS(st)) cc2 = (evt.Status >> 24) & 0xFF;
-
         if (cc2 == CC_SUCCESS) {
             RtlZeroMemory(c->Ep0Ring, sizeof(TRB) * RING_TRBS);
             c->Ep0Idx = 0;
             c->Ep0Cycle = 1;
             KeMemoryBarrier();
             g_RestartOk++;
-            return attempt;                 /* 0 = 一次成功 */
+            return attempt;
         }
+        doStop = TRUE;
+        doReset = TRUE;
         KeStallExecutionProcessor(200);
     }
-
     RtlZeroMemory(c->Ep0Ring, sizeof(TRB) * RING_TRBS);
     c->Ep0Idx = 0;
     c->Ep0Cycle = 1;
     KeMemoryBarrier();
     g_RestartFail++;
-    return 3;                               /* 3 = 三次都失败 */
+    return 3;
+}
+
+static ULONG XhciRestartEp0(PXHCI_CTRL c)
+{
+    return XhciRestartEp0Ex(c, TRUE, TRUE);
 }
 
 /* 诊断：连发 n 条 No-Op 命令，统计成功数。
