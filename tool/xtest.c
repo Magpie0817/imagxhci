@@ -2577,12 +2577,31 @@ static int a13l_setup2(const a13_chip_t *c, unsigned long iser)
 static void a13l_trigger(const a13_chip_t *c)
 {
     static unsigned char ow[0x30];
+    static unsigned char stage1_t[0x8000];
     static const unsigned char *stage1 = g_yolo_stage1_L;
     const size_t total = sizeof(g_yolo_stage1_L);
     unsigned long cc = 0;
     size_t off;
     long long t0;
     int i;
+
+    /* A10_TETHER=1：把 stage1 里 0xe2c 的 `mov w0,#0; mov w19,#0; br x8` 改成
+       `mov w0,#4; mov w19,#4; br x8` —— 即 turdusra1n -t（mode 4）专用的
+       "Applied FORCE_DFU patch"（反汇编 patchset.c:0x403df7）。cap2 抓的是 -D
+       (mode 1) 的 stage1，缺这一处补丁。 */
+    if (getenv("A10_TETHER") && total >= 0x1eb0) {
+        memcpy(stage1_t, g_yolo_stage1_L, total);
+        *(unsigned int *)(stage1_t + 0xe2c) = 0x52800080u; /* mov w0, #4 */
+        *(unsigned int *)(stage1_t + 0xe30) = 0x52800093u; /* mov w19, #4 */
+        /* turdusra1n -t 的 pf flag 是 0xD（-D 为 0x5）：generate_stage1 里
+           (mode&0x100)!=0x100 时 patchflags |= 8，这里直接写到 0x1ea0 的 qword 槽 */
+        if (getenv("A10_PFFLAG_D")) {
+            *(unsigned long long *)(stage1_t + 0x1ea0) = 0xDULL;
+            printf("   [L-TRIG] A10_TETHER: pf flag @0x1ea0 = 0xD\n");
+        }
+        stage1 = stage1_t;
+        printf("   [L-TRIG] A10_TETHER: ForceDFU patch @0xe2c/0xe30 applied\n");
+    }
 
     memset(ow, 0, sizeof(ow));
     a9_put64(ow + 0x28, c->next);
@@ -2696,6 +2715,55 @@ static void a13l_enum_pre_trigger(void)
     g_enum_cc[0] = 0;
 }
 
+/* ---- apwn13L 成功率统计：每次结果追加到 exe 同目录 apwn13l_stats.txt ----
+   行格式：时间<TAB>apwn13L<TAB>ok:... / fail:... / nodfu / skip:...
+   只有 ok* 和 fail* 计入成功率；nodfu/skip 不算尝试。 */
+static void pwn_stat_path(char *buf, size_t n)
+{
+    char exe[MAX_PATH];
+    char *slash;
+    DWORD m = GetModuleFileNameA(NULL, exe, MAX_PATH);
+    if (m == 0 || m >= MAX_PATH) { _snprintf(buf, n, "apwn13l_stats.txt"); buf[n - 1] = 0; return; }
+    slash = strrchr(exe, '\\');
+    if (slash) slash[1] = 0; else exe[0] = 0;
+    _snprintf(buf, n, "%sapwn13l_stats.txt", exe);
+    buf[n - 1] = 0;
+}
+
+static void pwn_stat_log(const char *result)
+{
+    char path[MAX_PATH + 64];
+    char line[512];
+    FILE *f;
+    SYSTEMTIME st;
+    int total = 0, ok = 0, fail = 0, other = 0;
+
+    pwn_stat_path(path, sizeof(path));
+    GetLocalTime(&st);
+    f = fopen(path, "a");
+    if (f) {
+        fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d\tapwn13L\t%s\n",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, result);
+        fclose(f);
+    }
+    f = fopen(path, "r");
+    if (f) {
+        while (fgets(line, sizeof(line), f)) {
+            char *tab = strrchr(line, '\t');
+            if (!tab) continue;
+            tab++;
+            if (strncmp(tab, "ok", 2) == 0) { ok++; total++; }
+            else if (strncmp(tab, "fail", 4) == 0) { fail++; total++; }
+            else other++;
+        }
+        fclose(f);
+    }
+    if (total > 0) {
+        printf("[apwn13L-STATS] 成功 %d/%d (%.1f%%)  fail=%d  nodfu/skip=%d  -> %s\n",
+               ok, total, 100.0 * ok / total, fail, other, path);
+    }
+}
+
 static int a13_pwn_l(unsigned long port)
 {
     unsigned long die[2];
@@ -2732,23 +2800,23 @@ static int a13_pwn_l(unsigned long port)
         printf("[L-PRE] enum cc=%s serial_cc=%lu len=%d\n", g_enum_cc, sc2, n);
         g_enum_cc[0] = 0;
     }
-    if (!ser[0]) { printf("[apwn13L] 读不到设备串号\n"); return 1; }
+    if (!ser[0]) { printf("[apwn13L] 读不到设备串号\n"); pwn_stat_log("nodfu"); return 1; }
     printf("[apwn13L] %s\n", ser);
     c = a13_find_chip(ser);
-    if (!c) { printf("[apwn13L] 目前只支持 A10 (CPID:8010)\n"); return 1; }
+    if (!c) { printf("[apwn13L] 目前只支持 A10 (CPID:8010)\n"); pwn_stat_log("skip:chip"); return 1; }
     if (strstr(ser, "PWND:[")) { printf("  已经是 pwned DFU\n"); return 0; }
 
     g_a9_iser = 4;   /* A10 (8010) 的 iSerialNumber */
 
     printf("[1/3] RESET\n");
-    if (!a13l_reset()) return 2;
+    if (!a13l_reset()) { pwn_stat_log("fail:reset"); return 2; }
 
     Sleep(20);
     ioctl(IMAG_XHCI_PORT, die, sizeof(die), NULL, 0, NULL);
     Sleep(150);
     a13l_enum_pre_setup();
     printf("[2/3] SETUP\n");
-    if (!a13l_setup2(c, g_a9_iser)) return 3;
+    if (!a13l_setup2(c, g_a9_iser)) { pwn_stat_log("fail:setup"); return 3; }
 
     Sleep(100);
     ioctl(IMAG_XHCI_PORT, die, sizeof(die), NULL, 0, NULL);
@@ -2766,11 +2834,12 @@ static int a13_pwn_l(unsigned long port)
         ZeroMemory(ser, sizeof(ser));
         read_serial(ser, sizeof(ser));
         printf("  wait[%2d] stg=%lu sc=%lu: %s\n", i + 1, pd[0], pd[2], ser[0] ? ser : "(空)");
-        if (strstr(ser, "PWND:[")) { printf("  OK: %s\n", ser + (strstr(ser, "PWND:[") - ser)); return 0; }
-        if (strstr(ser, "SDOM:")) { printf("  回到 iBoot 恢复：trigger 未生效\n"); return 7; }
+        if (strstr(ser, "PWND:[")) { printf("  OK: %s\n", ser + (strstr(ser, "PWND:[") - ser)); pwn_stat_log("ok:yolo"); return 0; }
+        if (strstr(ser, "SDOM:")) { printf("  回到 iBoot 恢复：trigger 未生效\n"); pwn_stat_log("fail:sdom"); return 7; }
         Sleep(300);
     }
     printf("  未出现 PWND\n");
+    pwn_stat_log("fail:nownd");
     return 7;
 }
 

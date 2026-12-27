@@ -236,6 +236,31 @@ static NTSTATUS EvtWaitTransfer(PXHCI_CTRL c, PTRB out, ULONG timeoutMs)
     return STATUS_IO_TIMEOUT;
 }
 
+/* 只认"属于指定 TRB"的传输事件（evt.Param == TRB 物理地址）。
+   以前 BulkOut/BulkIn 用 EvtWaitTransfer 抓任意一条传输事件：一次 Bulk OUT
+   如果拆了多个 TRB（>32KB 的 mux 帧），第一条的完成事件返回后其余 TRB 的
+   完成事件还留在环里/FIFO；紧接着的 Bulk IN 会把那条残留的 Bulk OUT
+   事件当成自己的（resid=0、cc=success），算出 got=16384，而 BulkInBuf
+   刚被清零 → 上层收到一整块 16KB 全零数据。 */
+static NTSTATUS EvtWaitTransferMatch(PXHCI_CTRL c, ULONGLONG trbPhys, PTRB out, ULONG timeoutMs)
+{
+    for (ULONG i = 0; i < timeoutMs * 20; i++) {
+        TRB evt;
+        while (EvtPoll(c, &evt)) EvtFifoPush(c, &evt);
+        while (EvtFifoPop(c, &evt, TRB_TYPE_TRANSFER_EVENT)) {
+            if (evt.Param == trbPhys) {
+                c->LastEvtType = TRB_TYPE_TRANSFER_EVENT;
+                c->LastEvtSlot = (evt.Control >> 24) & 0xFF;
+                *out = evt;
+                return STATUS_SUCCESS;
+            }
+            /* 不是本条 TD 的事件：丢弃，继续等 */
+        }
+        KeStallExecutionProcessor(50);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
 /* 只接受"命令完成事件"，跳过端口状态变化等其它事件 */
 static NTSTATUS EvtWaitCmd(PXHCI_CTRL c, PTRB out, ULONG timeoutMs)
 {
@@ -1641,6 +1666,8 @@ NTSTATUS XhciBulkOut(PXHCI_CTRL c, UCHAR epNum, const void *data, ULONG len, PUL
     ULONG dci = (ULONG)epNum * 2;
     ULONG off = 0;
     TRB evt;
+    ULONGLONG trbs[8];
+    ULONG ntrb = 0, ti;
 
     if (!c || !c->BulkRing || !c->SlotId) return STATUS_DEVICE_NOT_READY;
     if (len > c->BulkBufSize) return STATUS_BUFFER_TOO_SMALL;
@@ -1659,17 +1686,20 @@ NTSTATUS XhciBulkOut(PXHCI_CTRL c, UCHAR epNum, const void *data, ULONG len, PUL
         z.Param = c->BulkBufPhys;
         z.Status = 0;
         z.Control = TRB_TYPE(TRB_TYPE_NORMAL) | TRB_IOC;
-        BulkPush(c, z, NULL);
+        BulkPush(c, z, &trbs[ntrb]);
+        ntrb++;
     }
 
     while (off < len) {
         ULONG n = len - off;
         TRB t = {0};
         if (n > 32768) n = 32768;
+        if (ntrb >= 8) { if (pcc) *pcc = 0xFFFD0000u; return STATUS_INVALID_PARAMETER; }
         t.Param = c->BulkBufPhys + off;
         t.Status = n;
         t.Control = TRB_TYPE(TRB_TYPE_NORMAL) | TRB_IOC;
-        BulkPush(c, t, NULL);
+        BulkPush(c, t, &trbs[ntrb]);
+        ntrb++;
         off += n;
     }
 
@@ -1677,11 +1707,18 @@ NTSTATUS XhciBulkOut(PXHCI_CTRL c, UCHAR epNum, const void *data, ULONG len, PUL
     *(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4) = dci;
     (void)*(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4);
 
-    if (EvtWaitTransfer(c, &evt, 5000) != STATUS_SUCCESS) {
-        if (pcc) *pcc = 0xFFFF0000u | c->LastEvtType;
-        return STATUS_IO_TIMEOUT;
+    /* 每个 TRB 都要等到属于自己的完成事件（并按 TRB 物理地址核对），
+       否则多 TRB 传输的残留事件会被后面的 Bulk IN 误认。 */
+    for (ti = 0; ti < ntrb; ti++) {
+        ULONG cc;
+        if (EvtWaitTransferMatch(c, trbs[ti], &evt, 5000) != STATUS_SUCCESS) {
+            if (pcc) *pcc = 0xFFFF0000u | c->LastEvtType;
+            return STATUS_IO_TIMEOUT;
+        }
+        cc = (evt.Status >> 24) & 0xFF;
+        if (pcc) *pcc = cc;
+        if (cc != CC_SUCCESS && cc != CC_SHORT_PACKET) return STATUS_UNSUCCESSFUL;
     }
-    if (pcc) *pcc = (evt.Status >> 24) & 0xFF;
     return STATUS_SUCCESS;
 }
 
@@ -1692,6 +1729,7 @@ NTSTATUS XhciBulkIn(PXHCI_CTRL c, UCHAR epAddr, PVOID buf, ULONG len, PULONG pcc
     ULONG dci = (ULONG)(epAddr & 0x0F) * 2 + 1;
     TRB t = {0}, evt;
     ULONG cc, resid, got;
+    ULONGLONG trbPhys = 0;
 
     if (pgot) *pgot = 0;
     if (!c || !c->BulkInRing || !c->SlotId) return STATUS_DEVICE_NOT_READY;
@@ -1707,13 +1745,13 @@ NTSTATUS XhciBulkIn(PXHCI_CTRL c, UCHAR epAddr, PVOID buf, ULONG len, PULONG pcc
     t.Param = c->BulkInBufPhys;
     t.Status = len;
     t.Control = TRB_TYPE(TRB_TYPE_NORMAL) | TRB_IOC | TRB_DIR_IN;
-    BulkInPush(c, t, NULL);
+    BulkInPush(c, t, &trbPhys);
 
     KeMemoryBarrier();
     *(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4) = dci;
     (void)*(volatile ULONG *)((PUCHAR)c->Doorbell + c->SlotId * 4);
 
-    if (EvtWaitTransfer(c, &evt, timeoutMs ? timeoutMs : 5000) != STATUS_SUCCESS) {
+    if (EvtWaitTransferMatch(c, trbPhys, &evt, timeoutMs ? timeoutMs : 5000) != STATUS_SUCCESS) {
         /* 超时：把挂着的 TD 收掉并把端点重置到环首，下次调用干净重来 */
         XhciRestartBulkIn(c);
         if (pcc) *pcc = 0xFFFF0000u | c->LastEvtType;
