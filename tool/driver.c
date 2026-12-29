@@ -259,9 +259,16 @@ static void EvtIoControl(WDFQUEUE q, WDFREQUEST req, size_t outLen, size_t inLen
         /* 已经枚举过的端口不重复复位/寻址：这个控制器连续硬复位会把端口
            打进 Polling 死状态（实测四个口全废）。真实驱动也是枚举一次、
            之后只做传输。force 位 = 0x100 可强制重来一次。 */
-        if (!force && maxstage >= 3 && xc->PortAddressed == port && xc->SlotId) {
-            diag[0] = 3;
-            goto do_ctrl;
+        /* 快速路径只在端口仍"已使能且处于 U0"时成立：设备重启/USB 复位后
+           端口会停在 Polling（CCS=1 PED=0 PLS=7），此时 PortAddressed/SlotId
+           还是上一轮的旧值，但设备地址已经丢了，必须走下面的强制复位+重新寻址。 */
+        {
+            ULONG psc = *(volatile ULONG *)((PUCHAR)xc->Op + XHCI_PORTSC(port));
+            if (!force && maxstage >= 3 && xc->PortAddressed == port && xc->SlotId &&
+                (psc & PORTSC_PED) && ((psc & PORTSC_PLS_MASK) == 0)) {
+                diag[0] = 3;
+                goto do_ctrl;
+            }
         }
 
         diag[0] = 1;

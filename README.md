@@ -12,7 +12,8 @@ exploit needs. What this driver *can* do:
 | Survive a stalled `EP0` without the OS re-enumerating the device | — | ✓ endpoint reset / TR Dequeue recovery is ours to control |
 
 Repository layout: `src/` kernel driver, `tool/` user-mode test harness
-(`xtest.c`) and capture/replay helpers, `inf/` driver INF, `scripts/` install /
+(`xtest.c`), capture/replay helpers and `imagxhci_setup.c` (standalone
+install/uninstall/status exe), `inf/` driver INF, `scripts/` install /
 restore scripts.
 
 ---
@@ -250,6 +251,37 @@ returned a freshly zeroed 16 KB buffer (seen as spurious all-zero packets
 after multi-MB usbmux writes). `EvtWaitTransferMatch(trbPhys)` now matches the
 completion event to the specific TRB (and its completion code) for both
 Bulk In and Bulk Out.
+
+### Driver 1.0.0.85: port stuck in Polling auto-recovery
+
+`IMAG_XHCI_PORT` used to skip the port reset whenever the port already looked
+addressed (`PED=1`), even if the port link state was `Polling` (e.g. after a
+controller hard reset left a port half-trained). It now takes the fast path
+only when `PED=1` **and** `PLS == 0` (U0); otherwise it runs `XhciPortReset`
+itself. `xtest reset 1` recovers the port without a driver reload.
+
+### imagxhci-setup.exe: driver install / uninstall / status
+
+`tool/imagxhci_setup.c` is a standalone Windows tool (build with
+`tool/build_setup.sh`) that replaces the script-based install flow for end
+users:
+
+```
+imagxhci-setup.exe status
+imagxhci-setup.exe install [--controller "PCI\VEN_...\..."] [--no-restart]
+imagxhci-setup.exe uninstall
+```
+
+`install` checks administrator rights / Secure Boot / testsigning (runs
+`bcdedit /set testsigning on` and asks for a reboot if needed), imports
+`imagxhci.cer` into Root + TrustedPublisher, copies `imagxhci.sys`, registers
+the package with `pnputil`, picks the controller (already bound -> Apple
+device parent chain -> single xHCI controller -> `--controller`), force-binds
+the INF with `UpdateDriverForPlugAndPlayDevices` and restarts the device node.
+`uninstall` stops the service, deletes every `oemNN.inf` that mentions
+imagxhci, rescans PnP and verifies the controller is back on `usbxhci`.
+Keep `imagxhci.sys`, `imagxhci.inf`, `imagxhci.cat`, `imagxhci.cer` next to
+the exe.
 
 ### A4: limera1n through xHCI
 
